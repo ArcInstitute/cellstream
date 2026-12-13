@@ -132,6 +132,14 @@ def stringify_group_labels(values) -> np.ndarray:
     ``timedelta64`` as ``'1 days 00:00:00'`` rather than ``'1 days'``. Grouping on a date column
     is ordinary, so that would silently rename real groups.
 
+    A ``Categorical`` is named by its CATEGORIES, each stringified once and taken by code, not by
+    ``.astype(str)`` (#344). On pandas 3 that goes through ``np.asarray`` of the column, which
+    turns integer categories into float64 as soon as one value is missing: the groups were named
+    ``'0.0'`` / ``'1.0'`` where pandas 2 names them ``'0'`` / ``'1'``, and two integers that
+    collide as float64 (``2**53`` and ``2**53 + 1``) became ONE group. Stringifying the
+    categories is what pandas 2's ``.astype(str)`` does for a Categorical, so on pandas 2 no name
+    changes -- and on pandas 3 the names are pandas 2's.
+
     Pure: it normalizes and validates nothing, so it adds no error of its own. (Not "never
     raises" -- ``.astype(str)`` can still propagate a conversion error from an exotic object
     value, which is pre-existing and unchanged here.) Adding no NEW failure mode is the property
@@ -141,6 +149,15 @@ def stringify_group_labels(values) -> np.ndarray:
     ``validate_group_label_collision``, a cell-writer preflight.
     """
     s = _as_label_series(values)
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        # Fancy indexing returns a new array, so nothing below can write into the caller's obs.
+        cat = s.array
+        names = np.asarray(cat.categories.astype(str), dtype=object)
+        codes = np.asarray(cat.codes)
+        out = np.full(len(codes), MISSING_GROUP_LABEL, dtype=object)
+        present = codes >= 0
+        out[present] = names[codes[present]]
+        return out
     # copy=True is deliberate here and NOT a waste, unlike in validate_group_label_collision:
     # this function MUTATES `out` below. Dropping the copy would return -- and then write into
     # -- whatever buffer `.astype(str)` handed back, and whether that is ever a view of the

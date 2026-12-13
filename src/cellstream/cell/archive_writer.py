@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import shutil
+import hashlib
+import os
 import tempfile
 from pathlib import Path
 
@@ -15,31 +16,60 @@ from cellstream import header
 from cellstream import lock as _lock
 from cellstream.errors import ArchiveExistsError, LossyCastError
 from cellstream.narrow import _uint_dtype_from_max
+from cellstream.packed.writer import _PackedFileWriter
 
 from . import format as fmt
 from .codec import _import_pyfastpfor, codec_for
 from .writer import (
     _default_encode_threads,
+    _discard_staging,
     _file_size,
-    _reorder_and_finalize,
+    _pack_cell_from_sources,
+    _PayloadSource,
     _resolve_push_codec,
+    _sha256_update,
     _stream_encode_block_python,
     _validate_col_indices,
     _validate_zstd_frame_bounds,
+    _warn_left_behind,
 )
 
 
 class CellArchiveWriter:
-    """Append-only, push-model writer for one layout=cell .shad. Rows must arrive in ascending
-    global order; finalize plans the storage permutation (identity fast-path when already ordered).
-    Peak RAM O(block)+O(n_obs). The .shad's existence is the completion marker (pack tmp->rename).
+    """Append-only, push-model writer for one layout=cell ``.csad``. Rows must arrive in ascending
+    global order; finalize plans the storage permutation. Peak RAM O(block)+O(n_obs), plus the
+    payload copy's buffers: on the Rust engine 4 batch buffers of min(64 MiB, payload) each, up to
+    256 MiB per call, independent of block size. The ``.csad`` file's existence is the completion
+    marker (tmp file -> rename).
 
-    `finalize()` is the ONLY commit. `add_block` only encodes into a private tmp staging
-    directory -- nothing under `path` exists yet. `finalize` plans the storage permutation from
-    `obs`, reorders the staged frames (identity fast-path is a rename when already in final
-    order), writes obs/header/manifest, and packs the result to `path` via the usual
-    tmp-dir-then-atomic-rename. `abort()` -- and an un-finalized `__exit__`, clean or
-    exceptional -- discards the staging directory instead; it never produces a `.shad`.
+    `finalize()` is the ONLY commit; nothing under `path` exists before it. Where the encoded
+    frames go depends on ``tmp_dir``:
+
+    * In place (``tmp_dir`` None or ``path``'s own directory): ``__init__`` creates the packed
+      temp file `<path>.<pid>.<uuid4 hex>.tmp` beside `path`, and `add_block` appends the frames
+      to it at the payload offset. The file has no footer or trailer until `finalize`, so no
+      reader opens it as an archive. When the storage order is the input order (no `group_by`,
+      or a grouping the rows already follow), `finalize` encodes the rows still buffered, like
+      any flush, and copies none of the frames already written; it reads the whole payload back
+      only to hash it (``member_sha256=True`` without ``payload_checksum``; see `finalize`). It
+      then appends offsets, indptr and the obs/header/manifest members, fsyncs, and renames the
+      file onto `path`. A reordering `finalize` copies the frames once, in storage
+      order, into a fresh packed temp file and removes the first. Disk beside `path`: one
+      payload-sized file, two during a reordering `finalize`.
+    * Staging (any other ``tmp_dir``): `add_block` appends the frames to a staging file in a
+      private directory under ``tmp_dir``, and `finalize` copies them once, in storage order,
+      into a packed temp file beside `path`.
+
+    An in-place writer holds two open descriptors (the lock and the packed temp file) for its
+    life, one more than a staging writer.
+
+    `abort()` -- and an un-finalized `__exit__`, clean or exceptional -- removes the temp file
+    and the staging directory instead; it never produces a ``.csad``. A writer that crashes, is
+    killed, or is dropped without `finalize()` or `abort()` leaves its files behind. In place,
+    that is `<path>.<pid>.<uuid4 hex>.tmp` and the ``cellstream_cellw_*`` metadata directory
+    (empty until `finalize` writes into it), both beside `path`. In staging mode the leftovers
+    are under ``tmp_dir``, except that a writer that dies during `finalize` also leaves the
+    packed temp file beside `path`.
 
     Ordering contract (producer's responsibility, unverified): blocks given to `add_block` must
     arrive in ascending global row order, and `obs` given to `finalize` must be in that same
@@ -57,7 +87,7 @@ class CellArchiveWriter:
     Parameters
     ----------
     path
-        Output ``.shad`` path. Must not already exist unless ``overwrite=True``.
+        Output ``.csad`` path. Must not already exist unless ``overwrite=True``.
     n_vars
         Feature (column) count. Every block passed to ``add_block`` must have exactly this
         many columns.
@@ -102,9 +132,16 @@ class CellArchiveWriter:
         Escape hatch: skip the archive write lock. Same meaning and default as
         ``write_cell_archive``.
     tmp_dir
-        Scratch directory for the write staging area, used by both ``add_block`` (per-block
-        encode output) and ``finalize`` (reorder). Defaults to ``path.parent``, not
-        ``TMPDIR``/``/tmp`` -- same rationale as ``write_cell_archive``'s ``tmp_dir``.
+        Scratch directory. ``None`` (default) or ``path``'s own directory, however spelled,
+        selects the in-place write: the frames go straight into the packed temp file beside
+        ``path``, and ``tmp_dir`` holds only the metadata members ``finalize`` writes. The temp
+        file must sit beside ``path`` because ``os.replace`` is atomic only within one
+        filesystem. Any other directory selects the staging write: the frames are staged there
+        and ``finalize`` copies them once into the packed temp file. That keeps large scratch,
+        and the leftovers of a writer that dies before ``finalize``, out of the output
+        directory, at the cost of one full payload copy at ``finalize``. Never
+        ``TMPDIR``/``/tmp`` by default -- same rationale as ``write_cell_archive``'s
+        ``tmp_dir``.
     """
 
     def __init__(
@@ -169,9 +206,19 @@ class CellArchiveWriter:
             self._py_enc_cache = None
             tmp_base = Path(tmp_dir) if tmp_dir is not None else self.path.parent
             tmp_base.mkdir(parents=True, exist_ok=True)
+            self._pw = None
+            if tmp_dir is None or tmp_base.resolve() == self.path.parent.resolve():
+                self._pw = self._stack.enter_context(
+                    _PackedFileWriter(self.path, overwrite=overwrite)
+                )
+                # The payload is appended in place, right after the packed file's head block.
+                self._staging, self._payload_start = self._pw.tmp, self._pw.payload_start
+            # Running payload digest, kept only in place: a staging finalize hashes as it copies.
+            self._hasher = hashlib.sha256() if payload_checksum and self._pw is not None else None
             self._tmpd = Path(tempfile.mkdtemp(prefix="cellstream_cellw_", dir=str(tmp_base)))
-            self._staging = self._tmpd / "x_payload_staging"
-            self._staging.write_bytes(b"")
+            if self._pw is None:
+                self._staging, self._payload_start = self._tmpd / "x_payload_staging", 0
+                self._staging.write_bytes(b"")
             self._frame_lens, self._row_nnz = [], []
             self._total_nnz, self._max_value, self._n_obs = 0, 0, 0
             self._finalized = False
@@ -243,15 +290,15 @@ class CellArchiveWriter:
         # Transaction marks. The pure-Python arm writes each frame inside its per-row loop, so a
         # per-row rejection leaves the already-encoded rows appended while the except path
         # re-raises WITHOUT recording their lengths -- in_offsets[-1] can then never again equal
-        # the staging size and finalize() dies, potentially hours later (#282 item 10). The
-        # bookkeeping moves INSIDE the try as well, so a failure between the encode and the
-        # append (realistically MemoryError) cannot leave the file and the metadata disagreeing.
-        # Engine-agnostic on purpose: a no-op on the Rust arm (which encodes into per-worker
-        # .partN files and concatenates only on success), and writing it once is what makes the
-        # two arms observably identical -- the parity contract _validate_col_indices states below.
+        # the staging size and finalize() dies, potentially hours later. The bookkeeping moves
+        # INSIDE the try as well, so a failure between the encode and the append (realistically
+        # MemoryError) cannot leave the file and the metadata disagreeing.
+        # Engine-agnostic on purpose: the Rust arm also truncates its own append back on an error,
+        # but this truncate stays authoritative, and writing it once is what makes the two arms
+        # observably identical -- the parity contract _validate_col_indices states below.
         # Through an fd, never a path stat: a stale-short mark would truncate away bytes
         # belonging to blocks flushed EARLIER that are still counted in _frame_lens, killing
-        # a good push write instead of only discarding the block that failed (#305).
+        # a good push write instead of only discarding the block that failed.
         mark = _file_size(self._staging)
         snap = (
             len(self._frame_lens),
@@ -295,11 +342,17 @@ class CellArchiveWriter:
                         payload_fh=fh,
                         allow_lossy=self._allow_lossy,
                     )
-            self._frame_lens.append(np.asarray(blens, dtype=np.int64))
+            blens = np.asarray(blens, dtype=np.int64)
+            if self._hasher is not None:
+                hasher = self._hasher.copy()
+                _sha256_update(hasher, self._staging, mark, int(blens.sum()))
+            self._frame_lens.append(blens)
             self._row_nnz.append(np.diff(block.indptr).astype(np.int64))
             self._total_nnz += int(bnnz)
             self._max_value = max(self._max_value, int(bmax))
             self._n_obs += block.shape[0]
+            if self._hasher is not None:
+                self._hasher = hasher  # last: a failure above leaves the digest at the mark
         except BaseException as e:
             # BaseException, not Exception: a KeyboardInterrupt landing inside the encode would
             # otherwise skip the rollback entirely -- the same gap #287 documents elsewhere.
@@ -322,6 +375,10 @@ class CellArchiveWriter:
                 # KeyboardInterrupt or MemoryError landing in these two syscalls must not be the
                 # single path that skips abort(). (codex, checkpoint 2.)
                 self.abort()
+                # Under a filter that makes abort()'s leftover-staging warning an error, its message
+                # became a note on rollback_exc, the exception being handled; e is what propagates.
+                for staging_note in getattr(rollback_exc, "__notes__", None) or ():
+                    e.add_note(staging_note)
                 e.add_note(
                     "cellstream CellArchiveWriter: the staging file could not be rolled back "
                     f"after this error ({rollback_exc!r}); this writer is no longer usable. "
@@ -332,27 +389,6 @@ class CellArchiveWriter:
                     # abort() has already released the flock and the staging tmpd, so letting the
                     # interrupt win over `e` costs nothing and keeps Ctrl-C meaning Ctrl-C.
                     raise
-            # The Rust arm encodes into per-worker `<staging>.partN` files and removes them only
-            # on its successful concat path (rust/src/cell.rs), so a REJECTED Rust flush leaves
-            # one coalesced block's worth of scratch behind until finalize()/abort() rmtrees the
-            # staging dir. Verified: an 8-thread rejected flush leaves .part0..part7.
-            #
-            # Best-effort, and deliberately NOT abort()-on-failure the way a failed truncate is:
-            # a stale part is never READ again (the concat loop only ever opens the parts of its
-            # own call, and reorder_frames reads x_payload_staging alone), so this is a space
-            # leak, not a correctness one -- and tearing down a multi-hour push write over an
-            # undeletable scratch file would be the worse trade.
-            #
-            # AFTER the truncate, never before: the truncate is the load-bearing half of the
-            # rollback, so nothing that can raise may run ahead of it -- an interrupt in the sweep
-            # would otherwise restore the bookkeeping while leaving the appended staging bytes,
-            # which is exactly the inconsistent writer this whole transaction exists to prevent.
-            # The outer suppress covers the directory enumeration, the inner one each unlink.
-            # (codex, checkpoint 2.)
-            with contextlib.suppress(OSError):
-                for _part in self._staging.parent.glob(self._staging.name + ".part*"):
-                    with contextlib.suppress(OSError):
-                        _part.unlink()
             # add_note preserves the exact type/message/__cause__/traceback (unlike reconstructing
             # the exception). add-order rows = the order add_block() was called, which the caller can
             # map back to its own input; NOT the final storage order (decided by the perm at
@@ -386,11 +422,31 @@ class CellArchiveWriter:
         reference=None,
         sort_within_group=None,
         sort_order=None,
+        member_sha256=False,
     ):
+        """Commit the archive: write offsets, indptr and the obs/header/manifest members after the
+        payload, then publish the packed file at ``path``. In place with the storage order equal
+        to the input order, the frames stay where ``add_block`` wrote them; otherwise they are
+        copied once, in storage order (see the class docstring).
+
+        ``obs`` is in the order rows were added; ``group_by``, ``reference``,
+        ``sort_within_group`` and ``sort_order`` mean what they mean for ``write_cell_archive``.
+
+        ``member_sha256=True`` returns ``{member name: sha256 hex}`` for every member of the packed
+        file, in footer order (``manifest.json`` as stored, with its ``created_at``). The default
+        returns None and hashes nothing beyond ``payload_checksum``. In place,
+        ``payload_checksum=True`` makes each flush read back and hash the frames it appended
+        (``add_block`` cannot know the storage order yet). When the frames are copied, the
+        payload digest comes from the copy, and a reordering in-place ``finalize`` hashes them
+        again. In place without a copy, ``member_sha256=True`` with ``payload_checksum=False``
+        makes ``finalize`` read the payload once to hash it; pass ``payload_checksum=True`` to
+        avoid that read.
+        """
         if self._finalized:
             raise RuntimeError(
                 "CellArchiveWriter already finalized or aborted; create a new writer."
             )
+        written = False
         try:
             self._flush()
             if len(obs) != self._n_obs:
@@ -430,64 +486,106 @@ class CellArchiveWriter:
                 "total_nnz": self._total_nnz,
                 "indices_canonical": self._require_unique,
             }
-            _reorder_and_finalize(
-                self._tmpd,
-                self._staging,
-                in_offsets,
-                row_nnz,
-                obs=obs,
-                var=var,
-                uns=dict(uns) if uns else {},
-                group_by=group_by,
-                reference=reference,
-                sort_within_group=sort_within_group,
-                sort_order=sort_order,
-                codec_meta=codec_meta,
-                n_vars=self.n_vars,
-                out_path=self.path,
-                overwrite=self._overwrite,
-                payload_checksum=self._payload_checksum,
-            )
+            # Sized through an fd, never a path stat (#305).
+            fd = os.open(self._staging, os.O_RDONLY)
+            try:
+                size = os.fstat(fd).st_size - self._payload_start
+                src = _PayloadSource(str(self._staging), fd, self._payload_start, size)
+                digests = _pack_cell_from_sources(
+                    self._tmpd,
+                    [src],
+                    in_offsets,
+                    row_nnz,
+                    obs=obs,
+                    var=var,
+                    uns=dict(uns) if uns else {},
+                    group_by=group_by,
+                    reference=reference,
+                    sort_within_group=sort_within_group,
+                    sort_order=sort_order,
+                    codec_meta=codec_meta,
+                    n_vars=self.n_vars,
+                    out_path=self.path,
+                    overwrite=self._overwrite,
+                    payload_checksum=self._payload_checksum,
+                    member_sha256=member_sha256,
+                    inplace=self._pw,
+                    inplace_sha256=None if self._hasher is None else self._hasher.hexdigest(),
+                )
+            finally:
+                os.close(fd)
+            written = True
         finally:
             # Mark terminal on BOTH success and failure: the finally deletes the staging tmpd, so a
-            # failed finalize (obs/var mismatch, or a _reorder_and_finalize error) leaves the writer
-            # unusable. Flagging it here makes a subsequent add_block()/finalize() raise a clear
+            # failed finalize (obs/var mismatch, or a _pack_cell_from_sources error) leaves the
+            # writer unusable. Flagging it here makes a subsequent add_block()/finalize() raise a clear
             # "already finalized or aborted" error instead of a confusing I/O error on the now-deleted
             # staging path. (Copilot, PR #230.)
             self._finalized = True
-            self._discard_staging_and_release()
+            self._discard_staging_and_release(written=written)
+        return digests
 
-    def _discard_staging_and_release(self):
-        """Terminal cleanup: drop the staging tmpd, then ALWAYS release the archive lock.
+    def _discard_staging_and_release(self, *, written):
+        """Terminal cleanup: drop the staging tmpd, then ALWAYS remove an uncommitted packed temp
+        file and release the archive lock (the ExitStack).
 
-        The release sits in a `finally` because rmtree's ignore_errors=True swallows OSError
-        but NOT KeyboardInterrupt / SystemExit / MemoryError -- and without it, an interrupt
-        landing in the removal would strand the flock for the life of the process on a writer
-        the caller still holds a reference to. __exit__ already had this shape; finalize() and
-        abort() now match it. close() is idempotent. (codex, checkpoint 2.)
+        The release sits in a `finally` because _discard_staging turns an OSError into a warning
+        but lets KeyboardInterrupt / SystemExit / MemoryError through -- and without it, an
+        interrupt landing in the removal would strand the flock for the life of the process on a
+        writer the caller still holds a reference to. __exit__ already had this shape; finalize()
+        and abort() now match it. close() is idempotent. (codex, checkpoint 2.)
+
+        A staging directory that cannot be removed is named in a warning that says whether the
+        archive was ``written`` (ArcInstitute/cellstream#2). The removal is attempted once: a
+        later terminal call -- finalize() after a failed flush's rollback aborted, abort() after
+        finalize() -- neither retries it nor warns again, which after a finalize() that wrote
+        the archive would deny that it had.
         """
         try:
-            shutil.rmtree(self._tmpd, ignore_errors=True)
+            tmpd, self._tmpd = self._tmpd, None
+            if tmpd is not None:
+                _discard_staging(tmpd, written=written)
         finally:
-            self._stack.close()
+            pw, self._pw = self._pw, None
+            try:
+                self._stack.close()
+            finally:
+                if pw is not None:
+                    _discard_packed_tmp(pw.tmp, written=written)
 
     def abort(self):
         self._pending, self._pending_rows, self._pending_nnz = [], 0, 0
         self._finalized = True
-        self._discard_staging_and_release()
+        self._discard_staging_and_release(written=False)
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
         # Abort on ANY exit when not finalized (clean OR exception): a forgotten finalize() must not
-        # leak the staging tmpd. abort() discards, never commits -- no silent .shad. (Gemini, PR #230.)
+        # leak the staging tmpd. abort() discards, never commits -- no silent ``.csad``. (Gemini, PR #230.)
         try:
             if not self._finalized:
                 self.abort()
         finally:
             self._stack.close()  # unconditional: _finalized can be set without releasing
         return False
+
+
+def _discard_packed_tmp(tmp, *, written):
+    """Name ``tmp`` in a warning if closing its writer could not remove it."""
+    try:
+        os.lstat(tmp)
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass  # cannot tell whether it is gone, so report it as left behind
+    outcome = "The archive was written" if written else "The write did not complete"
+    _warn_left_behind(
+        f"layout='cell': could not remove the packed temp file {tmp}. {outcome}. Delete that "
+        "file; it was never published.",
+        written=written,
+    )
 
 
 def _ann_value_equal(va, vb):
@@ -545,6 +643,79 @@ def _widest(names):
             raise ValueError(f"incompatible float value dtypes across parts: {sorted(set(ns))}")
         return ns[0]
     return max(ns, key=lambda n: order[n])
+
+
+def _is_numeric_categorical(dtype) -> bool:
+    return isinstance(dtype, pd.CategoricalDtype) and dtype.categories.dtype.kind in "iufb"
+
+
+def _same_categories(a, b) -> bool:
+    # Stricter than CategoricalDtype equality, which holds across category dtypes (int8 against
+    # int64) -- and pd.concat then raises "dtype of categories must be the same". (codex.)
+    return (
+        a.ordered == b.ordered
+        and a.categories.dtype == b.categories.dtype
+        and a.categories.equals(b.categories)
+    )
+
+
+def _plain_values(col):
+    """An integer, float or boolean categorical's values as obs.parquet read them before #345:
+    int64 (float64 with a missing value), float64, or bool (object with a missing value)."""
+    import pyarrow as pa
+
+    return pa.array(col.array).dictionary_decode().to_pandas().set_axis(col.index).rename(col.name)
+
+
+def _concat_obs(obs_parts):
+    """``pd.concat`` of the parts' obs, safe for the categoricals obs.parquet now keeps (#345).
+
+    A categorical with integer, float or boolean categories (``_is_numeric_categorical``) reaches
+    ``pd.concat`` only when every part holds it with the very same categories; ``pd.concat`` then
+    keeps it. Any other categorical -- string or bytes categories, say -- reaches it unchanged,
+    as it did before #345. ``pd.concat`` of such numeric categoricals that differ -- as parts
+    subset from one AnnData usually do, since anndata drops unused categories -- is not safe
+    (codex): beside a part whose categories are empty (an
+    all-missing subset) it picks bool and turns every missing value into True, silently; across
+    category dtypes (int8 against int64) of ordered categoricals it raises; otherwise it falls
+    back to plain values, float64 for integers with a missing value. So when every part holds the
+    column as an unordered categorical over one category dtype, it is merged with the categories
+    unioned (sorted) and stays a categorical; any other mix -- ordered categories that differ,
+    category dtypes that differ, a part lacking the column or holding it otherwise -- is handed to
+    ``pd.concat`` as plain values, as obs.parquet read them before #345, so it concatenates
+    exactly as it did then.
+    """
+    from pandas.api.types import union_categoricals
+
+    prepared = [part.copy(deep=False) for part in obs_parts]
+    merged = {}
+    for name in dict.fromkeys(c for part in obs_parts for c in part.columns):
+        cols = [part[name] for part in obs_parts if name in part.columns]
+        if not all(isinstance(c, pd.Series) for c in cols):
+            continue  # a duplicated name, pandas' to deal with
+        held = [c for c in cols if _is_numeric_categorical(c.dtype)]
+        if not held:
+            continue
+        if len(held) == len(obs_parts) and all(
+            _same_categories(held[0].dtype, c.dtype) for c in held[1:]
+        ):
+            continue
+        if (
+            len(held) == len(obs_parts)
+            and not any(c.dtype.ordered for c in held)
+            and len({c.dtype.categories.dtype for c in held}) == 1
+        ):
+            try:
+                merged[name] = union_categoricals([c.array for c in held], sort_categories=True)
+            except TypeError:
+                pass
+        for part in prepared:
+            if name in part.columns and _is_numeric_categorical(part[name].dtype):
+                part[name] = _plain_values(part[name])
+    obs = pd.concat(prepared)
+    for name, values in merged.items():
+        obs[name] = values
+    return obs
 
 
 def _inherited_reference_mask(stores, reference, obs, group_by):
@@ -629,16 +800,19 @@ def concat_cell_archives(
     unsafe_no_lock=False,
     tmp_dir=None,
     annotations="preserve",
+    member_sha256=False,
 ):
-    """Merge N self-describing cell archives into one canonical archive by BYTE-COPYING frames --
-    no decode, no re-encode. Group/sort params default to the parts' manifests (must agree).
-    Peak RAM O(block)+O(n_obs), plus the annotation cost below when annotations are preserved.
+    """Merge N self-describing cell archives into one canonical archive by copying frames byte for
+    byte -- no decode, no re-encode. Group/sort params default to the parts' manifests (must agree).
+    Peak RAM O(block)+O(n_obs), plus the annotation cost below when annotations are preserved,
+    plus the copy buffers described on ``CellArchiveWriter`` (up to 256 MiB on the Rust engine).
 
-    The output is committed atomically, same as ``CellArchiveWriter.finalize``: nothing under
-    ``out`` exists until the final ``pack()`` (inside the shared ``_reorder_and_finalize`` tail)
-    succeeds, via the usual tmp-dir-then-atomic-rename. A failure partway through -- a manifest
-    disagreement, a truncated payload, an aborted byte-copy -- leaves any partial state in a temp
-    directory that is removed in a ``finally``, never at ``out``.
+    Frames are copied from each part straight into ``<out>.<pid>.<uuid4 hex>.tmp`` beside ``out``,
+    in storage order: each payload byte is read once and written once. The file is fsynced, then
+    renamed onto ``out``, so nothing under ``out`` exists before the merge succeeds. A failure
+    partway through -- a manifest disagreement, a truncated payload, an interrupted copy -- removes
+    the tmp file and leaves ``out`` untouched. Disk needed beside ``out``: one output-sized temp
+    file.
 
     Parameters
     ----------
@@ -649,7 +823,7 @@ def concat_cell_archives(
         ``schema_version``, integer-vs-float value storage, and ``var`` (feature space); float
         parts must additionally share ``value_dtype_on_disk``. Must be non-empty.
     out
-        Output ``.shad`` path for the merged archive. Must not already exist unless
+        Output ``.csad`` path for the merged archive. Must not already exist unless
         ``overwrite=True``.
     group_by, reference, sort_within_group, sort_order
         Storage-order controls, same meaning as ``write_cell_archive``'s parameters of the
@@ -657,7 +831,7 @@ def concat_cell_archives(
         must all agree; pass explicitly to override, or to merge parts whose manifests
         disagree on that setting.
     overwrite
-        When True, permit ``out`` to already exist (replaced atomically by the final pack).
+        When True, permit ``out`` to already exist (replaced atomically by the final rename).
         Default False raises ``ArchiveExistsError`` up front.
     payload_checksum
         When True, compute + store the merged payload's SHA-256. Default False.
@@ -665,8 +839,9 @@ def concat_cell_archives(
         Escape hatch: skip the archive write lock. Same meaning and default as
         ``write_cell_archive``.
     tmp_dir
-        Scratch directory for the merge staging area (byte-copied payload + any reorder).
-        Defaults to ``out.parent``; same rationale as ``write_cell_archive``'s ``tmp_dir``.
+        Scratch directory for the metadata members (``header.h5ad``, ``obs.parquet``,
+        ``groups.json``, ``manifest.json``), which are written there and then copied once into the
+        output; it never holds payload data. Defaults to ``out.parent``.
     annotations
         ``"preserve"`` (default) merges the parts' ``obsm``/``varm``/``obsp``/``varp`` into the
         output header: ``obsm`` is row-concatenated, ``obsp`` is assembled **block-diagonal**
@@ -681,6 +856,15 @@ def concat_cell_archives(
         O(n_obs x sum of obsm widths) + O(sum of nnz(obsp)) to the peak RAM above, and a **dense**
         ``obsp`` is the sharp edge, since the block-diagonal result is (sum n_i)^2 -- N times the
         parts' combined dense size for N parts.
+    member_sha256
+        When True, return ``{member name: sha256 hex}`` for every member of the packed file, in
+        footer order, hashed from the bytes as they are written (``manifest.json`` as stored, with
+        its ``created_at``). Default False hashes nothing beyond ``payload_checksum``.
+
+    Returns
+    -------
+    dict[str, str] or None
+        The member digests when ``member_sha256``, else None.
     """
     from .reader import CellStore, open_cell
 
@@ -689,7 +873,7 @@ def concat_cell_archives(
         raise ArchiveExistsError(f"{out} already exists. Pass overwrite=True.")
     # Existence check first, then acquire -- write_packed's order, and the same rationale as
     # write_cell_archive's: a plainly-existing output keeps its ArchiveExistsError. The lock
-    # spans the whole merge, because the byte-copy publishes at the tail pack(). (#280 item 5)
+    # spans the whole merge, because the output is published only at its end. (#280 item 5)
     with _lock.acquire_write_lock(
         out.with_suffix(out.suffix + ".lock"), op="write", unsafe_no_lock=unsafe_no_lock
     ):
@@ -700,8 +884,9 @@ def concat_cell_archives(
                 f"concat: annotations must be 'preserve' or 'drop', got {annotations!r}."
             )
 
-        stores, owned = [], []
+        stores, owned, extra_fds = [], [], []
         tmpd = None
+        written = False
         try:
             for p in parts:  # inside try: a mid-loop open_cell() failure still closes prior stores
                 if isinstance(p, CellStore):
@@ -787,59 +972,54 @@ def concat_cell_archives(
             tmp_base = Path(tmp_dir) if tmp_dir is not None else out.parent
             tmp_base.mkdir(parents=True, exist_ok=True)
             tmpd = Path(tempfile.mkdtemp(prefix="cellstream_cellcat_", dir=str(tmp_base)))
-            staging = tmpd / "x_payload_staging"
-
             offset_parts = []
             base_off = 0
             base_row = 0
+            sources = []
             row_nnz_parts, obs_parts, total_nnz = [], [], 0
-            with open(staging, "wb") as sf:
-                for s in stores:
-                    # BEFORE the byte-copy: concat byte-copies frames without decoding, so it
-                    # cannot CREATE an over-cap frame -- but a part written by a pre-fix release
-                    # can carry one, and merging it would republish an archive neither engine can
-                    # read (#282 item 9). Checking first means a bad part is rejected without
-                    # writing GBs into staging. The manifest key is value_dtype_on_disk (there is
-                    # no "value_dtype" key), matching the require-equal checks above.
-                    if m0.get("codec") == fmt.CODEC_ZSTD:
-                        _validate_zstd_frame_bounds(
-                            s.indptr,
-                            value_itemsize=fmt.np_dtype(m0["value_dtype_on_disk"]).itemsize,
-                            row_offset=base_row,
-                        )
-                    base_row += len(s.indptr) - 1
-                    p_path, base, length = s._packed.member_location(fmt.PAYLOAD)
-                    with open(p_path, "rb") as pf:  # byte-copy exactly `length` payload bytes
-                        pf.seek(base)
-                        remaining = length
-                        while remaining:
-                            chunk = pf.read(min(1 << 20, remaining))
-                            if not chunk:
-                                raise ValueError(
-                                    f"concat: truncated payload in a part ({remaining} left)."
-                                )
-                            sf.write(chunk)
-                            remaining -= len(chunk)
-                    # s.offsets is ALREADY int64 (CellStore reads it via np.frombuffer(dtype=int64)),
-                    # so no per-part astype copy is needed -- just rebase and stash the array; a
-                    # single np.concatenate below avoids materializing ~n_obs boxed Python ints.
-                    offset_parts.append(s.offsets[1:] + base_off)
-                    base_off += int(s.offsets[-1])
-                    row_nnz_parts.append(np.diff(s.indptr).astype(np.int64))
-                    # PER-PART length check, not just the aggregate below: the inherited
-                    # reference mask is built from each part's n_obs, so two parts whose
-                    # declared and actual obs lengths differ in compensating directions (4/4
-                    # declared, 3/5 actual) would sum correctly while the mask and the payload
-                    # kept 4/4 boundaries against obs's 3/5 -- a canonical-looking archive with
-                    # silently misassociated obs rows and reference membership.
-                    part_obs = s.obs
-                    if len(part_obs) != int(s.n_obs):
-                        raise ValueError(
-                            f"concat: a part declares n_obs={int(s.n_obs)} but its obs has "
-                            f"{len(part_obs)} rows; the part is inconsistent."
-                        )
-                    obs_parts.append(part_obs)
-                    total_nnz += int(s.indptr[-1])
+            for s in stores:
+                # BEFORE any payload byte is written: concat copies frames without decoding, so it
+                # cannot CREATE an over-cap frame -- but a part written by a pre-fix release can
+                # carry one, and merging it would republish an archive neither engine can read
+                # (#282 item 9). The manifest key is value_dtype_on_disk (there is no
+                # "value_dtype" key), matching the require-equal checks above.
+                if m0.get("codec") == fmt.CODEC_ZSTD:
+                    _validate_zstd_frame_bounds(
+                        s.indptr,
+                        value_itemsize=fmt.np_dtype(m0["value_dtype_on_disk"]).itemsize,
+                        row_offset=base_row,
+                    )
+                base_row += len(s.indptr) - 1
+                # Read through the fd the store already holds; the stores close only in the
+                # finally below, after the copy.
+                p_path, base, length = s._packed.member_location(fmt.PAYLOAD)
+                if s._pf.closed:
+                    # A caller-supplied store the caller already closed: read by path.
+                    fd = os.open(p_path, os.O_RDONLY)
+                    extra_fds.append(fd)
+                else:
+                    fd = s._pf.fileno()
+                sources.append(_PayloadSource(p_path, fd, base, length))
+                # s.offsets is ALREADY int64 (CellStore reads it via np.frombuffer(dtype=int64)),
+                # so no per-part astype copy is needed -- just rebase and stash the array; a
+                # single np.concatenate below avoids materializing ~n_obs boxed Python ints.
+                offset_parts.append(s.offsets[1:] + base_off)
+                base_off += int(s.offsets[-1])
+                row_nnz_parts.append(np.diff(s.indptr).astype(np.int64))
+                # PER-PART length check, not just the aggregate below: the inherited
+                # reference mask is built from each part's n_obs, so two parts whose
+                # declared and actual obs lengths differ in compensating directions (4/4
+                # declared, 3/5 actual) would sum correctly while the mask and the payload
+                # kept 4/4 boundaries against obs's 3/5 -- a canonical-looking archive with
+                # silently misassociated obs rows and reference membership.
+                part_obs = s.obs
+                if len(part_obs) != int(s.n_obs):
+                    raise ValueError(
+                        f"concat: a part declares n_obs={int(s.n_obs)} but its obs has "
+                        f"{len(part_obs)} rows; the part is inconsistent."
+                    )
+                obs_parts.append(part_obs)
+                total_nnz += int(s.indptr[-1])
 
             in_offsets = (
                 np.concatenate([np.array([0], dtype=np.int64), *offset_parts])
@@ -848,7 +1028,7 @@ def concat_cell_archives(
             )
             row_nnz = np.concatenate(row_nnz_parts) if row_nnz_parts else np.empty(0, np.int64)
             obs = (
-                pd.concat(obs_parts) if obs_parts else stores[0].obs.iloc[:0]
+                _concat_obs(obs_parts) if obs_parts else stores[0].obs.iloc[:0]
             )  # preserve index labels
 
             codec_meta = {
@@ -865,9 +1045,9 @@ def concat_cell_archives(
             }
             if not caller_supplied_reference and reference is not None and group_by is not None:
                 reference = _inherited_reference_mask(stores, reference, obs, group_by)
-            _reorder_and_finalize(
+            digests = _pack_cell_from_sources(
                 tmpd,
-                staging,
+                sources,
                 in_offsets,
                 row_nnz,
                 obs=obs,
@@ -882,14 +1062,22 @@ def concat_cell_archives(
                 out_path=out,
                 overwrite=overwrite,
                 payload_checksum=payload_checksum,
+                member_sha256=member_sha256,
                 obsm=obsm_cat,
                 varm=varm_cat,
                 obsp=obsp_cat,
                 varp=varp_cat,
             )
+            written = True
         finally:
-            if tmpd is not None:
-                shutil.rmtree(tmpd, ignore_errors=True)
-            for s, own in zip(stores, owned, strict=True):
-                if own:
-                    s.close()
+            try:
+                if tmpd is not None:
+                    _discard_staging(tmpd, written=written)
+            finally:
+                # Closed even if the removal is interrupted, or its warning made an error.
+                for fd in extra_fds:
+                    os.close(fd)
+                for s, own in zip(stores, owned, strict=True):
+                    if own:
+                        s.close()
+    return digests

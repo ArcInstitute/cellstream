@@ -8,10 +8,13 @@ tests from passing vacuously.
 The error these reproduce is byte-identical to the one observed in the wild:
 ``ValueError: reorder_frames: in_offsets[-1]=168 != staging file size 36``.
 
-⚠️ A Python-level ``os.stat`` patch cannot reach Rust's ``std::fs::metadata``, so the grouped test
-runs on the pure-Python engine. The Rust guard's own change -- sizing the staging file from the
-handle it opens to read it, instead of a separate ``stat`` on the path -- has no Python-injectable
-test; ``test_reorder_frames.py`` covers that it still fires on a genuinely wrong ``in_offsets``.
+``CellArchiveWriter.finalize`` sizes its staging file with ``os.fstat`` on the fd it reads from, on
+both engines, so the finalize test runs under either engine. The writer's staging file is its
+packed temp file ``<out>.<pid>.<uuid4 hex>.tmp``, whose name is known only once the writer exists,
+so the writer tests inject on ``w._staging.name``. Rust's ``reorder_frames`` sizes its
+staging file from the handle it opens to read it; a Python-level ``os.stat`` patch cannot reach it,
+so it has no injectable test here, and ``test_reorder_frames.py`` covers that it still fires on a
+genuinely wrong ``in_offsets``.
 """
 
 from __future__ import annotations
@@ -44,43 +47,25 @@ def _obs_var(n_obs):
     )
 
 
-def _write(out, obs, var, **finalize_kw):
-    with CellArchiveWriter(out, n_vars=N_VARS, value_dtype="int32") as w:
+def _write(w, obs, var):
+    with w:
         w.add_block(_block(4))
-        w.finalize(obs=obs, var=var, **finalize_kw)
+        w.finalize(obs=obs, var=var)
 
 
-def test_identity_fast_path_survives_a_stale_short_stat(tmp_path):
-    """``_reorder_and_finalize``'s identity fast-path validated ``in_offsets[-1]`` against
-    ``Path(staging).stat().st_size``. That is the site the observed failures came from -- 12 of
-    1500 writes on 3.13 + wekafs, 20 of 1500 on 3.11.
+def test_finalize_survives_a_stale_short_stat_on_staging(tmp_path):
+    """A stale-short path ``stat`` of the staging file -- the site the observed failures came from,
+    12 of 1500 writes on 3.13 + wekafs, 20 of 1500 on 3.11 -- must not reject a good write.
 
     Compared against a reference archive written WITHOUT the injection, so the contents are pinned
     too: a write that merely stopped raising while producing different bytes would fail here.
     """
     ref, victim = tmp_path / "ref.shad", tmp_path / "v.shad"
     obs, var = _obs_var(4)
-    _write(ref, obs, var)
-    with short_stat(STAGING):
-        _write(victim, obs, var)
-    assert_archives_equivalent(ref, victim)
-
-
-def test_grouped_reorder_survives_a_stale_short_stat(tmp_path, monkeypatch):
-    """The grouped path takes ``reorder_frames``, whose pure-Python arm sized the staging file with
-    ``os.path.getsize``.
-
-    Forced onto that arm deliberately: with the Rust extension live the guard is a
-    ``std::fs::metadata`` call inside the extension, which no Python-level patch can reach -- so on
-    the Rust engine this test would pass without exercising anything.
-    """
-    monkeypatch.setenv("CELLSTREAM_DISABLE_RUST", "1")
-    ref, victim = tmp_path / "gref.shad", tmp_path / "gv.shad"
-    obs, var = _obs_var(4)
-    obs["target_gene"] = ["g1", "g0", "g1", "g0"]  # non-identity storage order
-    _write(ref, obs, var, group_by="target_gene")
-    with short_stat(STAGING):
-        _write(victim, obs, var, group_by="target_gene")
+    _write(CellArchiveWriter(ref, n_vars=N_VARS, value_dtype="int32"), obs, var)
+    w = CellArchiveWriter(victim, n_vars=N_VARS, value_dtype="int32")
+    with short_stat(w._staging.name):
+        _write(w, obs, var)
     assert_archives_equivalent(ref, victim)
 
 
@@ -105,7 +90,7 @@ def test_flush_rollback_mark_survives_a_stale_short_stat(tmp_path):
             ),
             shape=(4, N_VARS),
         )
-        with short_stat(STAGING):
+        with short_stat(w._staging.name):
             with pytest.raises(ValueError):
                 w.add_block(bad)
         # The good block must still be intact: the rollback may only undo the failed flush.

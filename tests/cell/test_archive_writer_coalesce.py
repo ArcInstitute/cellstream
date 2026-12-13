@@ -138,37 +138,57 @@ def test_coalesce_abort_mid_buffer_leaves_no_shad(tmp_path):
     assert w._pending == [] and not out.exists()
 
 
-def test_reorder_finalize_identity_staging_size_mismatch_fails_loud(tmp_path):
-    """#233 (Copilot #230): the identity fast-path in _reorder_and_finalize must fail loud when
-    in_offsets[-1] != staging file size -- the validation reorder_frames does on the reorder path,
-    which the identity branch skips. Guards a truncated/corrupt payload from silently producing a
-    broken archive."""
-    from cellstream.cell.writer import _reorder_and_finalize
+@pytest.mark.parametrize("grouped", [False, True], ids=["identity", "reordered"])
+@pytest.mark.parametrize(
+    "in_offsets,staged_bytes,match",
+    [
+        ([1, 3, 5], 5, r"in_offsets\[0\]"),
+        ([0, 8, 5], 5, "non-decreasing"),
+        ([0, 3, 5], 10, "staging file size"),  # a truncated or corrupt payload
+        ([0, 5], 5, r"in_offsets length"),  # [0]==0, non-decreasing, size ok; 2 != n_obs+1
+    ],
+    ids=["nonzero_first", "non_monotonic", "size_mismatch", "wrong_length"],
+)
+def test_one_pass_pack_rejects_corrupt_in_offsets_before_writing(
+    tmp_path, in_offsets, staged_bytes, match, grouped
+):
+    """The one-pass tail copies frames without reorder_frames, so it runs the canonical in_offsets
+    guards itself, on the identity and the reordered storage order alike, before any byte reaches
+    the output: a corrupt offsets sidecar fails loud instead of producing a broken archive (#234)."""
+    from cellstream.cell.writer import _pack_cell_from_sources, _PayloadSource
 
     a = make_cell_adata()
+    obs = a.obs.iloc[:2].copy()
+    obs["target_gene"] = ["t01", "t00"]  # grouped storage order is [1, 0]
     tmpd = tmp_path / "wt"
     tmpd.mkdir()
     staging = tmpd / "x_payload_staging"
-    staging.write_bytes(b"\x00" * 10)  # 10 bytes on disk
-    with pytest.raises(ValueError, match="staging file size"):
-        _reorder_and_finalize(
-            tmpd,
-            staging,
-            np.array([0, 5], dtype=np.int64),  # in_offsets[-1]=5 != 10 -> identity-path mismatch
-            np.array([3], dtype=np.int64),  # row_nnz for 1 row -> identity perm
-            obs=a.obs.iloc[:1],
-            var=a.var,
-            uns={},
-            group_by=None,
-            reference=None,
-            sort_within_group=None,
-            sort_order=None,
-            codec_meta={"codec": "pfordelta", "schema_version": 5},
-            n_vars=a.n_vars,
-            out_path=tmp_path / "out.shad",
-            overwrite=False,
-            payload_checksum=False,
-        )
+    staging.write_bytes(b"\x00" * staged_bytes)
+    out = tmp_path / "out.shad"
+    with open(staging, "rb") as fh:
+        src = _PayloadSource(str(staging), fh.fileno(), 0, staged_bytes)
+        with pytest.raises(ValueError, match=match):
+            _pack_cell_from_sources(
+                tmpd,
+                [src],
+                np.asarray(in_offsets, dtype=np.int64),
+                np.array([3, 2], dtype=np.int64),
+                obs=obs,
+                var=a.var,
+                uns={},
+                group_by="target_gene" if grouped else None,
+                reference=None,
+                sort_within_group=None,
+                sort_order=None,
+                codec_meta={"codec": "pfordelta", "schema_version": 5},
+                n_vars=a.n_vars,
+                out_path=out,
+                overwrite=False,
+                payload_checksum=False,
+                member_sha256=False,
+            )
+    assert not out.exists()
+    assert list(tmp_path.glob("out.shad.*.tmp")) == []
 
 
 def test_validate_in_offsets_direct():
@@ -195,51 +215,6 @@ def test_validate_in_offsets_direct():
         _validate_in_offsets(np.asarray(5, dtype=np.int64), 0)  # 0D
     with pytest.raises(ValueError, match="1D array"):
         _validate_in_offsets(np.array([[0, 3], [3, 7]], dtype=np.int64), 7)  # 2D
-
-
-def _identity_call(tmp_path, *, in_offsets, row_nnz, n_obs, staging_bytes):
-    """Drive _reorder_and_finalize's identity fast-path with a corrupt offsets sidecar (#234)."""
-    from cellstream.cell.writer import _reorder_and_finalize
-
-    a = make_cell_adata()
-    tmpd = tmp_path / "wt"
-    tmpd.mkdir()
-    staging = tmpd / "x_payload_staging"
-    staging.write_bytes(b"\x00" * staging_bytes)
-    _reorder_and_finalize(
-        tmpd,
-        staging,
-        np.asarray(in_offsets, dtype=np.int64),
-        np.asarray(row_nnz, dtype=np.int64),
-        obs=a.obs.iloc[:n_obs],
-        var=a.var,
-        uns={},
-        group_by=None,
-        reference=None,
-        sort_within_group=None,
-        sort_order=None,
-        codec_meta={"codec": "pfordelta", "schema_version": 5},
-        n_vars=a.n_vars,
-        out_path=tmp_path / "out.shad",
-        overwrite=False,
-        payload_checksum=False,
-    )
-
-
-def test_identity_rejects_nonzero_first_offset(tmp_path):
-    with pytest.raises(ValueError, match=r"in_offsets\[0\]"):
-        _identity_call(tmp_path, in_offsets=[1, 5], row_nnz=[3], n_obs=1, staging_bytes=5)
-
-
-def test_identity_rejects_non_monotonic_offsets(tmp_path):
-    with pytest.raises(ValueError, match="non-decreasing"):
-        _identity_call(tmp_path, in_offsets=[0, 8, 5], row_nnz=[3, 2], n_obs=2, staging_bytes=5)
-
-
-def test_identity_rejects_wrong_length_offsets(tmp_path):
-    # [0]==0 ok, non-decreasing ok, staging size (5==5) ok, but size 2 != n_obs+1 (3).
-    with pytest.raises(ValueError, match=r"in_offsets length"):
-        _identity_call(tmp_path, in_offsets=[0, 5], row_nnz=[3, 2], n_obs=2, staging_bytes=5)
 
 
 def test_coalesced_flush_error_names_buffered_rows(tmp_path):

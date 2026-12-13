@@ -1,4 +1,5 @@
-"""AnnDataView's backed-AnnData contract: slice keys, var_names, file, isbacked, n_threads.
+"""AnnDataView's backed-AnnData contract: slice keys, var_names, file, isbacked, n_threads, and
+what `.X` reports about itself (#348).
 
 `tests/cell/test_reader.py::test_view_contract` covers the pre-existing surface (an ndarray key,
 `obs`/`var`, `shape`/`n_obs`/`n_vars`). This file covers the rest, and in particular pins that
@@ -12,8 +13,11 @@ from __future__ import annotations
 import errno
 import os
 
+import anndata as ad
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse as sp
 
 import cellstream
 from cellstream.cell.reader import CellStore
@@ -314,3 +318,72 @@ def test_defaults_are_unchanged(view_and_ref):
     rows = np.array([1, 7, 3])
     np.testing.assert_array_equal(_dense(view.X[rows]), _dense(ref[rows]))
     assert view.X[rows].dtype == np.float32
+
+
+# --- what .X reports about itself, as a csr_matrix does (#348) ------------------------------
+
+
+def test_x_reports_what_a_full_read_returns(view_and_ref):
+    view, _ref, _a = view_and_ref
+    full = view.X[:]
+    assert view.X.shape == full.shape
+    assert view.X.ndim == full.ndim == 2
+    assert view.X.dtype == full.dtype and isinstance(view.X.dtype, np.dtype)
+    assert view.X.nnz == full.nnz and type(view.X.nnz) is int
+    assert view.X.size == full.size
+    assert view.X.getnnz() == full.getnnz()
+    for axis in (1, -1):
+        np.testing.assert_array_equal(view.X.getnnz(axis=axis), full.getnnz(axis=axis))
+
+
+def test_x_reports_without_decoding_a_row(view_and_ref, monkeypatch):
+    view, ref, _a = view_and_ref
+
+    def _decode(*args, **kwargs):
+        raise AssertionError("an attribute decoded rows")
+
+    monkeypatch.setattr(view._store, "gather_rows", _decode)
+    assert view.X.shape == ref.shape and view.X.ndim == 2
+    assert view.X.dtype == np.float32
+    assert view.X.nnz == view.X.size == ref.nnz
+    np.testing.assert_array_equal(view.X.getnnz(axis=1), ref.getnnz(axis=1))
+
+
+def test_x_dtype_follows_a_float64_archive(tmp_path):
+    """dtype is what X[rows] returns -- gather_rows' default -- so float64 on a float64 archive,
+    not a fixed float32."""
+    a = make_cell_adata()
+    a.X = a.X.astype(np.float64) / 4
+    out = tmp_path / "f.shad"
+    write_cell_archive(a, out, codec="zstd", data_dtype="float64")
+    view = cellstream.open(out).to_anndata(backed=True)
+    assert view.X.dtype == np.float64 == view.X[:3].dtype
+
+
+@pytest.mark.parametrize("axis", [0, -2])
+def test_x_getnnz_per_column_is_refused_rather_than_decoded(view_and_ref, axis):
+    view, _ref, _a = view_and_ref
+    with pytest.raises(NotImplementedError, match="decode every row"):
+        view.X.getnnz(axis=axis)
+
+
+@pytest.mark.parametrize("axis", [2, -3])
+def test_x_getnnz_rejects_the_axes_scipy_rejects(view_and_ref, axis):
+    view, ref, _a = view_and_ref
+    with pytest.raises(ValueError, match="axis out of bounds"):
+        ref.getnnz(axis=axis)
+    with pytest.raises(ValueError, match="axis out of bounds"):
+        view.X.getnnz(axis=axis)
+
+
+def test_x_on_an_empty_archive(tmp_path):
+    out = tmp_path / "e.shad"
+    var = pd.DataFrame(index=[f"g{j}" for j in range(5)])
+    empty = ad.AnnData(
+        X=sp.csr_matrix((0, 5), dtype=np.uint16), obs=pd.DataFrame(index=[]), var=var
+    )
+    write_cell_archive(empty, out)
+    X = cellstream.open(out).to_anndata(backed=True).X
+    assert X.shape == (0, 5)
+    assert X.nnz == X.size == X.getnnz() == 0
+    assert X.getnnz(axis=1).shape == (0,)

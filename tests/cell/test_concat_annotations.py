@@ -261,10 +261,10 @@ def test_concat_annotation_mismatch_ignored_when_dropping(tmp_path, engine_env):
         s.close()
 
 
-def test_cellarchivewriter_finalize_unchanged(tmp_path):
-    """Byte-identity guard: _reorder_and_finalize gained four parameters; the push writer passes
-    none of them, and its output must not move. Grouped, so the non-identity permute path runs
-    with empty annotations."""
+def test_cellarchivewriter_finalize_matches_write_cell_archive_without_annotations(tmp_path):
+    """Byte-identity guard: the shared tail takes obsm/varm/obsp/varp; the push writer passes none
+    of them, and its output must equal write_cell_archive's. Grouped, so the non-identity permute
+    path runs with empty annotations."""
     a = make_cell_adata()
     ref = tmp_path / "ref.shad"
     write_cell_archive(a, ref, group_by="target_gene", reference=["t00"])

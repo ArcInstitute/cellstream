@@ -10,6 +10,9 @@ for tool-agnostic reads (polars, duckdb, pandas).
 
 from __future__ import annotations
 
+import json
+import math
+import warnings
 from pathlib import Path
 
 import anndata as ad
@@ -17,6 +20,12 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem
+
+from cellstream.errors import IncompatibleSchemaError
+
+#: The obs.parquet footer key recording the categorical columns parquet stores as plain values,
+#: which ``read_obs_parquet`` rebuilds from it (#345).
+OBS_CATEGORICALS_KEY = b"cellstream.categoricals"
 
 
 def permute_cell_axis_fields(obsm: dict, obsp: dict, perm) -> tuple[dict, dict]:
@@ -237,18 +246,218 @@ def read_header_full(path: str | Path) -> ad.AnnData:
     return ad.read_h5ad(str(path))
 
 
+#: The most the record may hold. The parquet footer is one Thrift message, and pyarrow -- so
+#: pd.read_parquet too -- refuses to read a footer string longer than 100 MB, so an unbounded
+#: record could leave obs.parquet unreadable by anything (codex).
+_MAX_RECORD_BYTES = 16 * 2**20
+
+#: How an infinite float category is spelled in the record: JSON numbers cannot be infinite.
+_INFINITIES = {"Infinity": math.inf, "-Infinity": -math.inf}
+
+
+def _categoricals_record(obs: pd.DataFrame) -> bytes | None:
+    """The ``OBS_CATEGORICALS_KEY`` record for ``obs``, or None if there is nothing to record.
+
+    It holds the categorical columns parquet stores as plain values, by column name: each one's
+    categories -- in order, unused ones included -- and whether they are ordered. pyarrow keeps a
+    pandas Categorical through parquet when its categories are strings or bytes. For integer,
+    float or boolean categories it stores the column's values and drops the categories, so
+    ``pd.read_parquet`` returns int64 (float64 once a value is missing, which merges integers that
+    collide as float64, such as 2**53 and 2**53 + 1), float64 or object (#345).
+
+    A column that would take the record past ``_MAX_RECORD_BYTES`` is left out with a warning,
+    and reads back as plain values, as every such column did before the record existed.
+    """
+    record, size = {}, 0
+    for name, dtype in obs.dtypes.items():
+        if not (isinstance(dtype, pd.CategoricalDtype) and dtype.categories.dtype.kind in "iufb"):
+            continue
+        categories = [
+            ("Infinity" if c > 0 else "-Infinity") if isinstance(c, float) and math.isinf(c) else c
+            for c in dtype.categories.tolist()
+        ]
+        entry = {"categories": categories, "ordered": bool(dtype.ordered)}
+        cost = len(json.dumps({str(name): entry}, allow_nan=False))
+        if size + cost > _MAX_RECORD_BYTES:
+            warnings.warn(
+                f"obs column {name!r} has {len(categories)} categories, too many for obs.parquet "
+                f"to record (more than {_MAX_RECORD_BYTES} bytes), so it will read back as plain "
+                "values rather than as a categorical; header.h5ad keeps it as written.",
+                UserWarning,
+                stacklevel=3,
+            )
+            continue
+        record[str(name)] = entry
+        size += cost
+    return json.dumps(record, allow_nan=False).encode() if record else None
+
+
 def write_obs_parquet(obs: pd.DataFrame, path: str | Path) -> None:
-    """Atomic write of obs as zstd parquet."""
+    """Atomic write of obs as zstd parquet.
+
+    A categorical with integer, float or boolean categories would read back as plain values, so
+    those columns are recorded in the footer under ``OBS_CATEGORICALS_KEY`` for
+    ``read_obs_parquet`` to rebuild (#345). An obs without one is written exactly as before.
+    (Parquet keeps a string or bytes categorical itself; datetime and timedelta ones are not
+    recorded, and anndata cannot write them to header.h5ad anyway.)
+    """
     import os
 
     path = Path(path)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    obs.to_parquet(tmp, compression="zstd", index=True)
+    record = _categoricals_record(obs)
+    if record is None:
+        obs.to_parquet(tmp, compression="zstd", index=True)
+    else:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        # What obs.to_parquet does -- Table.from_pandas (pandas 3.1 filtering the deprecation
+        # pyarrow triggers on timezone-aware data), df.attrs under PANDAS_ATTRS, write_table --
+        # plus the one footer key it has no way to take.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                r"(Series|DatetimeIndex)\.values returning an ndarray that drops timezone",
+            )
+            table = pa.Table.from_pandas(obs, preserve_index=True)
+        meta = dict(table.schema.metadata)
+        if obs.attrs:
+            meta[b"PANDAS_ATTRS"] = json.dumps(obs.attrs).encode()
+        meta[OBS_CATEGORICALS_KEY] = record
+        pq.write_table(table.replace_schema_metadata(meta), tmp, compression="zstd")
     os.replace(tmp, path)
 
 
-def read_obs_parquet(path: str | Path) -> pd.DataFrame:
-    return pd.read_parquet(path)
+def read_obs_parquet(source, columns=None) -> pd.DataFrame:
+    """Read an obs.parquet -- a path, or a seekable binary file -- as ``pd.read_parquet`` does,
+    then rebuild each categorical ``write_obs_parquet`` recorded: the stored values, with the
+    recorded categories in their order, as the type the values are stored as (#345).
+
+    ``columns`` is ``pd.read_parquet``'s: None reads every column, [] the index alone. A file
+    without the record -- every obs.parquet written before it existed -- reads exactly as before.
+    """
+    import pyarrow.parquet as pq
+
+    recorded = _recorded_categoricals(pq.read_schema(_rewound(source)))
+    obs = pd.read_parquet(_rewound(source), columns=columns)
+    by_name = {str(c): c for c in obs.columns}
+    wanted = [name for name in recorded if name in by_name]
+    if wanted:
+        table = pq.read_table(_rewound(source), columns=wanted)
+        for name in wanted:
+            obs[by_name[name]] = _rebuilt_categorical(table.column(name), recorded[name], name)
+    return obs
+
+
+def read_obs_parquet_index(source) -> pd.Index:
+    """``read_obs_parquet(source).index``, read without the columns (``columns=[]``).
+
+    pyarrow before 26 reads a table of no column as zero rows when the index is kept only as
+    pandas metadata -- a RangeIndex written with ``index=None``, which no cellstream writer does --
+    so an index read alone came back EMPTY there. One shorter than the file is read again, whole.
+    """
+    import pyarrow.parquet as pq
+
+    index = read_obs_parquet(source, columns=[]).index
+    if len(index) != pq.read_metadata(_rewound(source)).num_rows:
+        index = read_obs_parquet(source).index
+    return index
+
+
+def _rewound(source):
+    # A file is read several times, each from its start; a path is simply reopened.
+    if hasattr(source, "seek"):
+        source.seek(0)
+    return source
+
+
+def _recorded_categoricals(schema) -> dict:
+    """The ``OBS_CATEGORICALS_KEY`` record, checked against the file's schema; {} without one."""
+    import pyarrow as pa
+
+    raw = (schema.metadata or {}).get(OBS_CATEGORICALS_KEY)
+    if raw is None:
+        return {}
+    where = f"obs.parquet's {OBS_CATEGORICALS_KEY.decode()} record"
+    try:
+        recorded = json.loads(raw)
+    except ValueError as e:
+        raise IncompatibleSchemaError(f"{where} is not JSON: {e}") from e
+    if not isinstance(recorded, dict):
+        raise IncompatibleSchemaError(f"{where} is not a JSON object.")
+    for name, entry in recorded.items():
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("categories"), list)
+            and isinstance(entry.get("ordered"), bool)
+        ):
+            raise IncompatibleSchemaError(
+                f"{where} for column {name!r} is not an object with a 'categories' list and a "
+                "boolean 'ordered'."
+            )
+        if name not in schema.names:
+            raise IncompatibleSchemaError(f"{where} names a column the file lacks: {name!r}.")
+        stored = schema.field(name).type
+        if pa.types.is_dictionary(stored):  # a pyarrow that keeps the dictionary on its own
+            stored = stored.value_type
+        if not (
+            pa.types.is_integer(stored)
+            or pa.types.is_floating(stored)
+            or pa.types.is_boolean(stored)
+        ):
+            raise IncompatibleSchemaError(
+                f"{where} names column {name!r}, which is stored as {stored}, not as integer, "
+                "float or boolean values."
+            )
+    return recorded
+
+
+def _rebuilt_categorical(values, entry: dict, name: str) -> pd.Categorical:
+    """The Categorical a recorded column was written from: its stored ``values`` (an Arrow
+    column, null where missing) coded against the ``entry``'s categories."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    where = f"obs.parquet column {name!r}"
+    if pa.types.is_dictionary(values.type):
+        # No pyarrow to date reads an integer, float or boolean column back as a dictionary. One
+        # that did could not restore the unused categories or their order: only the record has.
+        values = values.cast(values.type.value_type)
+    recorded = entry["categories"]
+    if pa.types.is_floating(values.type):
+        recorded = [_INFINITIES.get(c, c) if isinstance(c, str) else c for c in recorded]
+    # Checked before Arrow sees them, which converts 1.5 to an int64 1 without a word.
+    if pa.types.is_boolean(values.type):
+        typed = all(isinstance(c, bool) for c in recorded)
+    elif pa.types.is_integer(values.type):
+        typed = all(isinstance(c, int) and not isinstance(c, bool) for c in recorded)
+    else:
+        typed = all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in recorded)
+    try:
+        if not typed:
+            raise TypeError("a category of another type")
+        categories = pa.array(recorded, type=values.type)
+        if categories.to_pylist() != recorded:
+            raise ValueError("a category the type cannot hold exactly")
+    except (TypeError, ValueError, pa.ArrowInvalid, OverflowError) as e:
+        raise IncompatibleSchemaError(
+            f"{where}: its recorded categories are not {values.type} values ({e})."
+        ) from e
+    codes = pc.index_in(values, value_set=categories)
+    # A value missing from the categories would otherwise become a missing value, silently.
+    if codes.null_count != values.null_count:
+        raise IncompatibleSchemaError(
+            f"{where} holds a value that is not one of its recorded categories."
+        )
+    try:
+        return pd.Categorical.from_codes(
+            codes.fill_null(-1).to_numpy(),
+            categories=pd.Index(categories.to_numpy(zero_copy_only=False)),
+            ordered=entry["ordered"],
+        )
+    except ValueError as e:  # a category recorded twice
+        raise IncompatibleSchemaError(f"{where}: {e}") from e
 
 
 def write_var_parquet(var: pd.DataFrame, path: str | Path) -> None:

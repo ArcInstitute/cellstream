@@ -103,11 +103,37 @@ def test_update_obs_on_a_grouped_archive_keeps_its_groups(sample_adata, tmp_path
 
 @pytest.mark.parametrize("copy", ["obs.parquet", "header.h5ad"])
 def test_update_obs_accepts_the_group_by_column_from_either_stored_copy(
-    sample_adata, tmp_path, copy
+    sample_adata, tmp_path, monkeypatch, copy
 ):
-    """On pandas 2 an integer categorical with a missing value names its groups '1' in
-    header.h5ad but '1.0' in obs.parquet, the copy a reader's obs returns. An unchanged column
-    from either keeps every group as written, so both pass."""
+    """In an archive written before #345, an integer categorical with a missing value names its
+    groups '1' in header.h5ad but '1.0' in obs.parquet, the copy a reader's obs returns. An
+    unchanged column from either keeps every group as written, so both pass."""
+    import cellstream.header
+    from tests._archive_helpers import write_obs_parquet_before_345
+
+    codes = (np.arange(sample_adata.n_obs) % 3).astype(np.int8)
+    codes[::7] = -1
+    sample_adata.obs["batch"] = pd.Categorical.from_codes(
+        codes, categories=pd.Index([0, 1, 2], dtype="int64")
+    )
+    f = tmp_path / "b.shardpack"
+    with monkeypatch.context() as m:
+        m.setattr(cellstream.header, "write_obs_parquet", write_obs_parquet_before_345)
+        write_sharded(sample_adata, f, format="v2", group_by="batch", target_shard_bytes=8192)
+    pa = PackedArchive(f)
+    groups = pa.member_bytes("groups.json")
+    assert ShardedArchive(f).obs["batch"].dtype == np.float64  # the case: the copies disagree
+    obs = ShardedArchive(f).obs if copy == "obs.parquet" else pa.header_adata().obs
+
+    ShardedArchive(f).update_obs(obs.assign(qc_pass=True))
+
+    assert PackedArchive(f).member_bytes("groups.json") == groups
+    assert "qc_pass" in ShardedArchive(f).obs.columns
+
+
+def test_a_fresh_archive_keeps_an_integer_categorical_through_update_obs(sample_adata, tmp_path):
+    """Written since #345, obs.parquet records the categorical, so both stored copies hold it
+    alike, and an edit made from the obs a reader returns keeps it."""
     codes = (np.arange(sample_adata.n_obs) % 3).astype(np.int8)
     codes[::7] = -1
     sample_adata.obs["batch"] = pd.Categorical.from_codes(
@@ -115,14 +141,15 @@ def test_update_obs_accepts_the_group_by_column_from_either_stored_copy(
     )
     f = tmp_path / "b.shardpack"
     write_sharded(sample_adata, f, format="v2", group_by="batch", target_shard_bytes=8192)
-    pa = PackedArchive(f)
-    groups = pa.member_bytes("groups.json")
-    obs = ShardedArchive(f).obs if copy == "obs.parquet" else pa.header_adata().obs
+    groups = PackedArchive(f).member_bytes("groups.json")
 
-    ShardedArchive(f).update_obs(obs.assign(qc_pass=True))
+    for _ in range(2):  # as written, then after an edit
+        stored = ShardedArchive(f).obs["batch"]
+        pd.testing.assert_series_equal(stored, PackedArchive(f).header_adata().obs["batch"])
+        assert stored.dtype == sample_adata.obs["batch"].dtype
+        ShardedArchive(f).update_obs(ShardedArchive(f).obs.assign(qc_pass=True))
 
     assert PackedArchive(f).member_bytes("groups.json") == groups
-    assert "qc_pass" in ShardedArchive(f).obs.columns
 
 
 def test_update_obs_length_mismatch_raises(sample_adata, tmp_path):

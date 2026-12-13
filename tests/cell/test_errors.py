@@ -134,10 +134,6 @@ def test_rust_raises_distinct_non_integer_counts_type(tmp_path):
     if not rust_available():
         pytest.skip("Rust unavailable")
 
-    # encode_cells_typed's per-worker encode_block creates a sibling `<out>.part{N}`
-    # staging file (pfor.rs:677) before any value is validated, so the output path
-    # must be a real writable location -- /dev/null.part0 would fail with an unrelated
-    # PermissionError (/dev is not writable) before ever reaching count_u32().
     out = str(tmp_path / "payload.bin")
 
     # one fractional value -> NonIntegerCounts, translated to NonIntegerCountsError

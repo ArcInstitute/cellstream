@@ -3,6 +3,7 @@
 
 def test_error_hierarchy():
     from cellstream.errors import (
+        ArchiveChangedError,
         ArchiveExistsError,
         ArchiveLockedError,
         CellstreamError,
@@ -12,6 +13,7 @@ def test_error_hierarchy():
     )
 
     for cls in (
+        ArchiveChangedError,
         ArchiveLockedError,
         IncompatibleSchemaError,
         LossyCastError,
@@ -42,6 +44,9 @@ def test_errors_reexported_from_package():
     assert cellstream.LossyCastError is cellstream.errors.LossyCastError
     assert hasattr(cellstream, "PackedOnlyError")
     assert cellstream.PackedOnlyError is cellstream.errors.PackedOnlyError
+    # #354: raised by a CellStore edit of an archive that changed since the store read it.
+    assert cellstream.ArchiveChangedError is cellstream.errors.ArchiveChangedError
+    assert "ArchiveChangedError" in cellstream.__all__
 
 
 def test_removed_error_classes_are_gone():

@@ -10,9 +10,12 @@ is a non-issue). Bulk read (spawn pool over row-ranges) lives in read_cell_bulk.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import io
 import json
+import os
+import threading
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,8 +23,11 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from cellstream.errors import IncompatibleSchemaError
-from cellstream.packed.reader import PackedArchive
+from cellstream import lock as _lock
+from cellstream.errors import ArchiveChangedError, ArchiveLockedError, IncompatibleSchemaError
+from cellstream.header import read_obs_parquet, read_obs_parquet_index
+from cellstream.manifest import EDIT_TOKEN
+from cellstream.packed.reader import PackedArchive, _apply_recovery
 from cellstream.v2.reader_cpu import _open_member_mmap
 
 from . import format as fmt
@@ -185,12 +191,80 @@ class GroupSpan(NamedTuple):
 
 
 class CellStore:
-    """Lazy handle over a layout=cell .shad archive."""
+    """Lazy handle over a layout=cell ``.csad`` archive.
 
-    def __init__(self, path):
+    Open one with :func:`cellstream.open`. A store is a context manager: ``with
+    cellstream.open(path) as store:`` closes it at the end of the block.
+
+    **Edits and other handles (#354).** :meth:`update_obs`, :meth:`update_var` and
+    :meth:`update_header` rewrite the archive's metadata in place. Each first compares the
+    archive's edit token -- ``manifest.json``'s ``edit_token``, which every write and every edit
+    replaces -- with the one this store holds: the token it read at open, or the one its own last
+    edit wrote. If another handle edited the archive since, or it was written again at this path,
+    the edit raises :class:`~cellstream.errors.ArchiveChangedError` and changes nothing, this
+    store included: reopen the archive and redo the edit. Edits through one store run one at a
+    time: one started from another thread while another runs fails at once with
+    :class:`~cellstream.errors.ArchiveLockedError`. Reads are not synchronized with edits, though:
+    do not read through a store while another thread edits through it. A field read meanwhile can
+    be cached as it was before the edit, and a later ``update_header(update_all=True)`` would
+    write that copy back, past the token, which the store shares with its own edits.
+
+    ``exclusive=True`` takes the archive's write lock at open and holds it until :meth:`close`.
+    Every other writer -- another exclusive store, an ordinary store's edit, a write to this
+    path -- then fails at once with :class:`~cellstream.errors.ArchiveLockedError`, while readers
+    are not blocked. The store's own edits run under the lock it holds, and refuse
+    ``unsafe_no_lock=True``.
+    """
+
+    def __init__(self, path, *, exclusive: bool = False):
         self.path = Path(path)
-        self._packed = PackedArchive(self.path)
+        self._exclusive = bool(exclusive)
+        # The write lock an exclusive store holds from open to close(): the generator behind
+        # acquire_write_lock, suspended inside it while the lock is held, so that closing it runs
+        # the lock's own release, once (_release_lock); None while no lock is held -- an ordinary
+        # store, or an exclusive one after close() -- and the process that took it, which a
+        # fork()ed child is not (_holds_lock) (#354).
+        self._lock = None
+        self._lock_pid = None
+        # One edit at a time through this store, and no close() of an exclusive one during an edit
+        # (_guarded): one guard per process (_guard).
+        self._edit_guards = {os.getpid(): threading.RLock()}
+        try:
+            if self._exclusive:
+                if not self.path.exists():
+                    # Before the lock: acquire_write_lock creates the lock file's directory, which
+                    # a mistyped path would leave behind.
+                    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(self.path))
+                self._lock_pid = os.getpid()
+                # On the store before it runs: closing a generator releases the lock if it was
+                # taken and does nothing if it was not, so the cleanup below is right however soon
+                # after the acquisition an interrupt arrives. An ExitStack left a gap between the
+                # acquisition and the registration of its release (Copilot).
+                self._lock = _lock.acquire_write_lock.__wrapped__(
+                    self.path.with_suffix(self.path.suffix + ".lock"), op="open_exclusive"
+                )
+                next(self._lock)  # takes the lock
+            self._open_archive()
+        except BaseException:
+            self._release_lock()  # a store that failed to open holds no lock
+            raise
+
+    def _holds_lock(self) -> bool:
+        """True while this store holds the archive's write lock in this process: opened with
+        ``exclusive=True``, not closed, and not a fork()ed child's inherited copy -- the child
+        shares the holder's open file description, but the lock and its edits are the holder's
+        (#354)."""
+        return self._lock is not None and self._lock_pid == os.getpid()
+
+    def _open_archive(self) -> None:
+        # An exclusive store holds the lock by now, so it reads the footer and the edit token
+        # under it, after finishing any interrupted edit itself (_read_footer).
+        self._packed = self._read_footer()
         self.manifest = self._packed.manifest
+        # The edit token this store's edits pass the packed writer, to compare with the archive's
+        # (#354). Replaced only by the token one of this store's own edits writes, never by a
+        # reload (_edit_metadata).
+        self._edit_token = self.manifest.get(EDIT_TOKEN)
         if self.manifest.get("layout") != fmt.LAYOUT_CELL:
             raise IncompatibleSchemaError(
                 f"{self.path}: not a layout='cell' archive "
@@ -315,6 +389,7 @@ class CellStore:
         self._decoder_cache = None
         self._decoder_n_vars = self.n_vars
         self._obs = None
+        self._obs_names = None
         self._var = None
         self._uns = None
         self._hdr = None
@@ -322,6 +397,19 @@ class CellStore:
         self._varm = None
         self._obsp = None
         self._varp = None
+
+    def _read_footer(self) -> PackedArchive:
+        """Parse the archive's footer, once any interrupted edit is finished.
+
+        An exclusive store finishes one itself, under the lock it holds. PackedArchive's own
+        recovery takes the lock first; finding it held -- by this store -- it would leave the
+        ``.tailbak`` to the holder, as it does for a live writer's edit in progress, and parse
+        the torn tail that a failed edit of this store left (#354).
+        """
+        if self._holds_lock():
+            _apply_recovery(self.path)
+            return PackedArchive(self.path, _recover=False)
+        return PackedArchive(self.path)
 
     def _repr_parts(self):
         """What ``__repr__`` prints, gathered without reading obs or materialising the header.
@@ -894,7 +982,8 @@ class CellStore:
     @property
     def obs(self) -> pd.DataFrame:
         if self._obs is None:
-            self._obs = pd.read_parquet(io.BytesIO(self._packed.member_bytes(fmt.OBS)))
+            self._obs = read_obs_parquet(io.BytesIO(self._packed.member_bytes(fmt.OBS)))
+            self._obs_names = None  # obs_names now returns this frame's index
         return self._obs
 
     def _header(self):
@@ -912,12 +1001,47 @@ class CellStore:
         return self._var
 
     @property
+    def obs_names(self) -> pd.Index:
+        """The cells' names in storage order: ``self.obs.index``, without loading ``obs``.
+
+        Once ``obs`` is loaded this is its index. Until then obs.parquet's index is read alone --
+        no column, through a window over the archive -- by the reader ``obs`` uses
+        (:func:`~cellstream.header.read_obs_parquet_index`, over
+        :func:`~cellstream.header.read_obs_parquet`), so it is identical to ``obs.index``, dtype
+        and name included. It is kept until ``obs`` is loaded or a metadata edit reloads the
+        store. (One exception reads the columns too, keeping only the index: on pyarrow before
+        26, an index kept only as pandas metadata, which no cellstream writer stores.)
+
+        These are obs.parquet's labels, as read back from it, and can differ from header.h5ad's
+        string names: an archive written from an obs with a non-string index has a non-string
+        one here. A :class:`~cellstream.cell.archive_writer.CellArchiveWriter` archive given a
+        default integer index returns an int64 index, while :func:`cellstream.read_h5ad` -- an
+        AnnData -- names the same cells ``'0'``, ``'1'``, ...
+        """
+        if self._obs is not None:
+            return self._obs.index
+        if self._obs_names is None:
+            with self._packed._member_window(fmt.OBS) as w:
+                self._obs_names = read_obs_parquet_index(w)
+        return self._obs_names
+
+    @property
+    def var_names(self) -> pd.Index:
+        """
+        var.index alias that matches scanpy/anndata conventions.
+        Note: due to smaller size of .var, lazy-loads.
+
+        :return: pd.Index of var
+        """
+        return self.var.index
+
+    @property
     def uns(self) -> dict:
         if self._uns is None:
             # header.h5ad member -> uns dict (via the packed archive's header AnnData).
             # Mirrors `var` above exactly -- same source member, same lazy cache. Before this,
             # CellArchiveSource.uns unconditionally returned {} (PR4 review finding 1):
-            # write_cell_archive(some.shad, out.shad, ...) -- the codec-migration / re-encode
+            # write_cell_archive(some.csad, out.csad, ...) -- the codec-migration / re-encode
             # workflow PR4 exists for -- silently dropped uns on every re-encode.
             self._uns = dict(self._header().uns)
         return self._uns
@@ -954,23 +1078,168 @@ class CellStore:
         which the edit does not rebuild (#339). Only the metadata tail is rewritten
         (docs/format.md section 2.4, via
         :func:`cellstream.packed.writer.update_obs_packed`); ``X`` is not touched. This store
-        then re-reads the footer and drops its cached metadata. Any other handle opened on the
-        archive before the edit -- another ``CellStore``, a reader in another process -- still
-        holds the old metadata offsets and must be reopened.
+        then re-reads the footer and drops its cached metadata.
+
+        If the archive changed since this store read it -- another handle edited it, or it was
+        written again at this path -- the edit raises
+        :class:`~cellstream.errors.ArchiveChangedError` before writing anything, and leaves this
+        store as it was: reopen the archive and redo the edit. Each edit gives the archive a new
+        edit token, so a handle opened before it is refused in turn when it edits; until reopened,
+        such a handle also still reads through the metadata offsets it read at open (#354).
+
+        An exclusive store (``exclusive=True``) edits under the write lock it holds, and refuses
+        ``unsafe_no_lock=True`` with ``ValueError``.
         """
+        self._check_can_edit(unsafe_no_lock)
         from cellstream.packed.writer import update_obs_packed
 
-        self._edit_metadata(update_obs_packed, new_obs, unsafe_no_lock)
+        with self._guarded():
+            self._edit_metadata(
+                lambda: update_obs_packed(self.path, new_obs, **self._edit_kwargs(unsafe_no_lock))
+            )
 
     def update_var(self, new_var, *, unsafe_no_lock: bool = False) -> None:
         """Replace the archive's ``var`` in place, then refresh this store. ``new_var`` must keep
         the stored feature order; otherwise as :meth:`update_obs`."""
+        self._check_can_edit(unsafe_no_lock)
         from cellstream.packed.writer import update_var_packed
 
-        self._edit_metadata(update_var_packed, new_var, unsafe_no_lock)
+        with self._guarded():
+            self._edit_metadata(
+                lambda: update_var_packed(self.path, new_var, **self._edit_kwargs(unsafe_no_lock))
+            )
 
-    def _edit_metadata(self, update, frame, unsafe_no_lock) -> None:
-        """Run ``update`` on this archive, then re-read its footer and drop every cached frame.
+    def update_header(
+        self,
+        *,
+        obs=None,
+        var=None,
+        uns=None,
+        obsm=None,
+        varm=None,
+        obsp=None,
+        varp=None,
+        update_all: bool = False,
+        unsafe_no_lock: bool = False,
+    ) -> None:
+        """Replace any subset of header fields in place, then refresh this store.
+
+        Each given field (``obs`` / ``var`` / ``uns`` / ``obsm`` / ``varm`` / ``obsp`` / ``varp``)
+        replaces that slot whole -- ``obsm={"X_umap": u}`` drops every other ``obsm`` key, so add
+        one with ``obsm={**store.obsm, "X_umap": u}`` -- and a field left ``None`` is carried over
+        from the archive, read under the edit's lock. ``obs`` / ``var`` keep the contract of
+        :meth:`update_obs` / :meth:`update_var`: the same index, and on a grouped archive the
+        ``group_by`` labels. ``uns`` / ``obsm`` / ``varm`` / ``obsp`` / ``varp`` live only in
+        ``header.h5ad``; an edit that leaves ``obs`` alone carries ``obs.parquet`` over
+        byte-for-byte. With no field to write, the archive is not touched.
+
+        ``obsm`` / ``obsp`` rows must be in this archive's row order, ``self.obs.index`` -- on a
+        grouped archive that is group order, not the order of the AnnData it was written from. A
+        wrong row count is refused, and so is a DataFrame whose labels -- its index, and an
+        ``obsp`` / ``varp`` frame's columns -- are not the archive's names in that order. A plain
+        array carries no labels, so one in input order is stored on the wrong cells, silently.
+        Reorder it first: ``emb[adata.obs_names.get_indexer(store.obs.index)]``.
+
+        ``update_all=True`` writes back each field this store has LOADED -- read through
+        ``self.obs``, ``self.uns``, ... -- which is how edits made in place to those cached objects
+        are kept; it may not be combined with an explicit field. A field never read cannot hold
+        an edit, and is carried over. Loaded is not edited, though: reading ``obs`` -- ``self.obs``,
+        a view's ``.obs``, :meth:`gather_rows_adata`, :meth:`read_group_adata` -- loads it, and
+        ``update_all`` then rewrites ``obs.parquet`` from it. That is costly on a large archive,
+        and on one written before #345 it makes plain values of ``header.h5ad``'s integer / float
+        / bool categoricals, as ``obs.parquet``'s copy already has them. To write only what
+        changed, name it: ``store.update_header(uns=store.uns)``. If another handle edited the
+        archive after this store read it, the edit is refused rather than overwrite that edit with
+        this store's copies (#354).
+
+        As with :meth:`update_obs`, only the metadata tail is rewritten, ``X`` is not touched, an
+        edit of an archive that changed since this store read it raises
+        :class:`~cellstream.errors.ArchiveChangedError` and changes nothing, and an exclusive
+        store refuses ``unsafe_no_lock=True``.
+        """
+        self._check_can_edit(unsafe_no_lock)
+        from cellstream.packed.writer import update_header_packed
+
+        explicit = {
+            "obs": obs,
+            "var": var,
+            "uns": uns,
+            "obsm": obsm,
+            "varm": varm,
+            "obsp": obsp,
+            "varp": varp,
+        }
+        if update_all and any(value is not None for value in explicit.values()):
+            raise ValueError(
+                "update_header: update_all=True takes every field from the store's in-memory "
+                "state; pass no explicit field alongside it."
+            )
+        if not update_all and all(value is None for value in explicit.values()):
+            # Nothing to write -- and a tail rewrite is not free: it backs up and rewrites the
+            # whole tail, obs.parquet included.
+            return
+        # The loaded fields are taken under the guard, with the edit that writes them: taken
+        # before, another thread's edit through this store could land in between and give the
+        # store its token, which these older copies would then pass with (#354).
+        with self._guarded():
+            if update_all:
+                # The loaded fields only -- each property caches its field on first read. Reading
+                # an unread field here would load it just to write it back: for obs that
+                # re-encodes obs.parquet, and on an archive written before #345 replaces
+                # header.h5ad's non-string categoricals with obs.parquet's plain values.
+                fields = {name: getattr(self, f"_{name}") for name in explicit}
+                if all(value is None for value in fields.values()):
+                    return  # nothing loaded, so nothing to write
+            else:
+                fields = explicit
+            self._edit_metadata(
+                lambda: update_header_packed(
+                    self.path, **self._edit_kwargs(unsafe_no_lock), **fields
+                )
+            )
+
+    def _check_can_edit(self, unsafe_no_lock) -> None:
+        """Refuse what an exclusive store cannot edit with, first thing in every edit: an
+        exclusive store edits under the write lock it holds, so not with ``unsafe_no_lock=True``,
+        not after :meth:`close` released that lock, and not in a fork()ed child, which inherited
+        the store but not the lock (#354)."""
+        if not self._exclusive:
+            return
+        if unsafe_no_lock:
+            raise ValueError(
+                "unsafe_no_lock=True: this store was opened with exclusive=True, and its edits "
+                "run under the write lock it holds."
+            )
+        if self._lock is None:
+            raise ValueError(
+                f"{self.path}: this store was opened with exclusive=True and is closed, so it no "
+                "longer holds the write lock; reopen the archive to edit it."
+            )
+        if not self._holds_lock():
+            raise ValueError(
+                f"{self.path}: this store was opened with exclusive=True by process "
+                f"{self._lock_pid}, which holds the write lock; a fork()ed child cannot edit "
+                "through it. Open the archive in the child instead."
+            )
+
+    def _edit_kwargs(self, unsafe_no_lock) -> dict:
+        """The keywords every edit passes the packed writer: the edit token this store holds, to
+        compare with the archive's, and whether the store holds the write lock already -- an
+        exclusive store, which must not take it a second time (#354)."""
+        return {
+            "unsafe_no_lock": unsafe_no_lock,
+            "expected_token": self._edit_token,
+            "_lock_held": self._holds_lock(),
+        }
+
+    def _edit_metadata(self, do_edit) -> None:
+        """Run the no-argument ``do_edit`` on this archive, then re-read its footer, drop every
+        cached frame, and take the edit token the edit wrote.
+
+        ``do_edit`` is a thunk closing over the packed writer call, which returns that token -- a
+        callable rather than a ``(fn, frame)`` pair so an edit with more than one input
+        (``update_header``) routes through the same reload/rollback (#349). The caller holds
+        :meth:`_guarded`.
 
         The payload mmap and the offsets / indptr arrays stay: they come from members stored
         below shard_region_end, which an edit leaves in place byte-for-byte, footer entries
@@ -978,19 +1247,85 @@ class CellStore:
         one that failed after truncating left a .tailbak, which that reopen applies, restoring
         the tail the old footer describes. Best effort there -- the edit's own error is the one to
         report.
+
+        Except after ArchiveChangedError, which leaves the store as it was, cached frames
+        included (#354): the edit changed nothing, and what the caller edited in place is still
+        there to redo on a reopened store.
+
+        The store's edit token is never one a reload reads, only the one its own edit wrote. A
+        reload can see another handle's edit -- after a failed edit of this store, say one
+        refused with ArchiveLockedError while an exclusive store held the lock -- and taking that
+        edit's token would let a later edit of this store, made from fields read before it, pass
+        the check and undo it. So if another handle edits between this store's edit and its
+        reload, the store's next edit is refused, and the caller reopens.
         """
         try:
-            update(self.path, frame, unsafe_no_lock=unsafe_no_lock)
+            token = do_edit()
+        except ArchiveChangedError:
+            raise
         except BaseException:
             with contextlib.suppress(Exception):
                 self._reload_metadata()
             raise
         self._reload_metadata()
+        self._edit_token = token
+
+    @contextlib.contextmanager
+    def _guarded(self):
+        """One edit at a time through this store, and no :meth:`close` of an exclusive store
+        during one (#354). Every edit runs inside it, from the moment it reads what it writes --
+        ``update_all``'s loaded fields -- to its re-read of the archive.
+
+        Two threads editing through one store share its token. An exclusive store's edits do not
+        take the archive's lock, as they run under the one the store holds, so without the guard
+        two of them would rewrite the tail at the same time, and a close() from another thread
+        would release the lock under a running edit. And through any store, an edit landing
+        between another's read of the loaded fields and its rewrite would hand that rewrite the
+        newer token, with which it would write the older copies back over the edit. So a second
+        edit fails at once, with ArchiveLockedError, as a second writer does on the archive's
+        lock, and an exclusive store's close() waits for the running edit (close).
+
+        A fork()ed child gets a guard of its own (_guard). (An exclusive store's child copy is
+        refused before it gets here.) The guard is held in a local from acquire to release: the
+        one released is the one acquired.
+        """
+        guard = self._guard()
+        try:
+            if not guard.acquire(blocking=False):
+                raise ArchiveLockedError(
+                    f"{self.path}: another edit through this store, or its close(), is in "
+                    "progress in another thread."
+                )
+            self._check_can_edit(False)  # an exclusive store may have closed since the first check
+            yield
+        finally:
+            # Released if this thread holds it, which an RLock knows: release() refuses a thread
+            # that does not own it. So an interrupt raised the moment acquire() returned, before
+            # anything could note that it had, still frees the guard; a guard left held would
+            # refuse every later edit and hang an exclusive store's close() (Copilot). One call,
+            # not an ownership check followed by the release, where an interrupt at the check
+            # skipped the release (codex).
+            try:
+                guard.release()
+            except RuntimeError:
+                pass  # not taken by this thread: acquire() refused it, or never ran
+
+    def _guard(self) -> threading.RLock:
+        """This process's edit guard (:meth:`_guarded`). A fork()ed child gets a new one: the guard
+        it inherited may be held by a thread the child does not have. ``setdefault`` is atomic, so
+        two threads making the child's first edits at once agree on one guard -- replacing an
+        attribute instead let each install and hold its own (codex)."""
+        pid = os.getpid()
+        guard = self._edit_guards.get(pid)
+        if guard is None:
+            guard = self._edit_guards.setdefault(pid, threading.RLock())
+        return guard
 
     def _reload_metadata(self) -> None:
-        self._packed = PackedArchive(self.path)
+        # Re-reads everything but the edit token (_edit_metadata).
+        self._packed = self._read_footer()
         self.manifest = self._packed.manifest
-        self._obs = self._var = self._uns = self._hdr = None
+        self._obs = self._obs_names = self._var = self._uns = self._hdr = None
         self._obsm = self._varm = self._obsp = self._varp = None
         self._groups = None
 
@@ -999,15 +1334,55 @@ class CellStore:
         return (self.n_obs, self.n_vars)
 
     def close(self) -> None:
-        # NOT a try/finally: if _mm.close() raises (BufferError -- a live exported view, e.g. a
-        # gather_rows caller whose in-flight exception is still pinning a payload reference), the
-        # mapping is still valid and _pf must stay open too. Unconditionally closing _pf here used
-        # to turn that recoverable BufferError into a live mmap + numpy view over a closed fd --
-        # the next heap operation (a stray gc.collect()) could then abort the process instead of
-        # just failing this call. Only close the backing file once the mmap itself actually
-        # closed. (PR4 final review, Critical.)
-        self._mm.close()
-        self._pf.close()
+        """Release the payload mmap and the file handle, and an exclusive store's write lock.
+        Calling it again does nothing.
+
+        The lock is released even when the mmap cannot be closed -- ``BufferError``, while a
+        view of the payload is still alive. The store can then still read, until a later
+        ``close()`` succeeds, but it no longer edits: its edits run under the lock. Keeping the
+        lock instead would lock the archive for every other writer until this process exits, if
+        the view were never dropped (#354).
+
+        An exclusive store's close() waits for an edit running in another thread, which runs
+        under the lock (_guarded). A fork()ed child's copy neither waits nor releases: it holds no
+        lock, and the guard it inherited may be held by a thread the child does not have.
+        """
+        guard = self._guard() if self._holds_lock() else contextlib.nullcontext()
+        with guard:
+            try:
+                # NOT a try/finally: if _mm.close() raises (BufferError -- a live exported view,
+                # e.g. a gather_rows caller whose in-flight exception is still pinning a payload
+                # reference), the mapping is still valid and _pf must stay open too.
+                # Unconditionally closing _pf here used to turn that recoverable BufferError into
+                # a live mmap + numpy view over a closed fd -- the next heap operation (a stray
+                # gc.collect()) could then abort the process instead of just failing this call.
+                # Only close the backing file once the mmap itself actually closed. (PR4 final
+                # review, Critical.)
+                self._mm.close()
+                self._pf.close()
+            finally:
+                self._release_lock()
+
+    def _release_lock(self) -> None:
+        """Release the write lock this store holds, if any -- once (#354). Closing the lock's
+        generator runs acquire_write_lock's release where the generator holds the lock, and does
+        nothing where it never took it or already finished."""
+        held, self._lock = self._lock, None
+        if held is not None:
+            held.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.close()
+            return
+        # The block raised, and that is the error to report. Its traceback can still pin a view
+        # of the payload -- an exception from inside gather_rows does -- and close() then fails
+        # with BufferError, after releasing the lock; the mapping goes with the last view.
+        with contextlib.suppress(BufferError):
+            self.close()
 
 
 def _decode_cell_range_into_shm(task):
@@ -1417,5 +1792,5 @@ def read_cell_bulk(
         store.close()
 
 
-def open_cell(path) -> CellStore:
-    return CellStore(path)
+def open_cell(path, *, exclusive: bool = False) -> CellStore:
+    return CellStore(path, exclusive=exclusive)

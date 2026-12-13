@@ -9,14 +9,18 @@ adata[perm].copy()); grouping only changes order, not per-cell addressability.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
 import hashlib
 import json
 import mmap
 import os
+import shutil
+import sys
 import tempfile
 import warnings
 from pathlib import Path
+from typing import NamedTuple
 
 import anndata as ad
 import numpy as np
@@ -26,13 +30,18 @@ from cellstream import __version__ as _cellstream_version
 from cellstream import grouping, header
 from cellstream import lock as _lock
 from cellstream.errors import ArchiveExistsError, NonIntegerCountsError
-from cellstream.manifest import dump_manifest
+from cellstream.manifest import EDIT_TOKEN, dump_manifest, new_edit_token
 from cellstream.narrow import (
     _fold_block_uint_max,
     _uint_dtype_from_max,
     data_min_uint_dtype_streaming,
 )
-from cellstream.packed.writer import _pack_directory
+from cellstream.packed.writer import (
+    _CELL_DATA_MEMBERS,
+    _metadata_members,
+    _pack_directory,
+    _PackedFileWriter,
+)
 from cellstream.v2.format import MAX_CHUNK_DECOMPRESSED_BYTES
 from cellstream.v2.materialize import cast_data
 
@@ -44,6 +53,28 @@ from .format import _plan_blocks
 # float copy (26 GB at 6.5B nnz) plus bool masks -- the #216 review finding. 16M elements is
 # 64 MB at float32. Rust needs none of this: CountU32 folds the check into the encode loop.
 _VALIDATE_CHUNK = 1 << 24
+
+# Prefix of write_cell_archive's staging directory. Kept stable because it is what a reader of
+# the output directory has to recognize as cellstream's own leftover (ArcInstitute/cellstream#2).
+_STAGING_PREFIX = "cellstream_cell_"
+
+# Payload copy limits for copy_frames, read at call time so tests can shrink them.
+_COPY_PIECE_BYTES = 1 << 20  # max bytes per positioned read (both engines)
+_COPY_PLAN_FRAMES = 1 << 20  # frames planned per numpy chunk (Python engine)
+_COPY_BATCH_BYTES = 64 << 20  # bytes per batch buffer; the Rust engine holds 4
+_COPY_BATCH_RUNS = 65_536  # runs per batch (Rust engine)
+# Threads reading pieces of a batch at once (Rust engine); I/O-bound, not sized to the CPU count.
+_COPY_READ_THREADS = 32
+
+
+class _PayloadSource(NamedTuple):
+    """An open, readable ``fd`` whose bytes ``[base, base + length)`` are one piece of an
+    input-order payload; ``path`` names the file in error messages."""
+
+    path: str | os.PathLike[str]
+    fd: int
+    base: int
+    length: int
 
 
 def _has_non_uint_value(data) -> bool:
@@ -120,14 +151,14 @@ def _file_size(path) -> int:
 
 
 def _validate_in_offsets(in_offsets, staged_size, *, n_obs=None):
-    """Canonical in_offsets guards, shared by _reorder_frames_python and _reorder_and_finalize's
-    identity fast-path (which skips reorder_frames and so would otherwise skip these). The three
+    """Canonical in_offsets guards, shared by _reorder_frames_python and _pack_cell_from_sources
+    (which copies frames without reorder_frames and so would otherwise skip these). The three
     VALUE guards -- in_offsets[0]==0, non-decreasing, in_offsets[-1]==staged_size -- have messages
     byte-identical to the Rust reorder_frames (rust/src/cell.rs); the tested parity substrings are
     "in_offsets[0]", "non-decreasing", and "staging file size". The STRUCTURAL guards have NO Rust
     counterpart (Rust enforces them at its typed FFI boundary, not with these messages): the 1D-array
-    check (Rust's reorder_frames takes a PyReadonlyArray1) and the optional identity-path-only n_obs
-    length check (Rust uses the perm-length check, which the identity branch has no perm to run).
+    check (Rust's reorder_frames takes a PyReadonlyArray1) and the optional n_obs length check,
+    which _pack_cell_from_sources passes in place of reorder_frames' perm-length check.
 
     in_offsets is UNTRUSTED (this IS the corrupt-input guard). Monotonicity is checked by ADJACENT
     COMPARISON, never np.diff: numpy int64 subtraction WRAPS silently -- for [0, 2**63-1, -2] the
@@ -265,6 +296,61 @@ def _reorder_frames_python(staging_path, out_path, in_offsets, perm):
     return out_offsets
 
 
+def _copy_frames_python(out, sources, in_offsets, perm, *, compute_sha256) -> str | None:
+    """Write the frames of ``sources`` (_PayloadSource regions whose concatenation is the
+    input-order payload) to the open file ``out`` in ``perm`` order, merging frames adjacent in both
+    source and output into one read. Returns the sha256 hex of the bytes written, or None. Serial
+    twin of the Rust copy_frames (same error messages); plans ``_COPY_PLAN_FRAMES`` perm entries
+    at a time with numpy, so a one-run-per-frame order costs one ``preadv`` per frame."""
+    in_offsets = np.asarray(in_offsets, dtype=np.int64)
+    perm = np.asarray(perm, dtype=np.int64)
+    n = in_offsets.size - 1
+    cum = np.zeros(len(sources) + 1, dtype=np.int64)
+    cum[1:] = np.cumsum([int(s.length) for s in sources])
+    hasher = hashlib.sha256() if compute_sha256 else None
+    buf = memoryview(bytearray(_COPY_PIECE_BYTES))
+    for c0 in range(0, perm.size, _COPY_PLAN_FRAMES):
+        p = perm[c0 : c0 + _COPY_PLAN_FRAMES]
+        bad = (p < 0) | (p >= n)
+        if bad.any():
+            raise ValueError(
+                f"copy_frames: perm entry {int(p[np.argmax(bad)])} out of range for {n} frames"
+            )
+        start = in_offsets[p]
+        length = in_offsets[p + 1] - start
+        nonempty = length != 0
+        start, length = start[nonempty], length[nonempty]
+        if start.size == 0:
+            continue
+        src = np.searchsorted(cum, start, side="right") - 1
+        # A frame starts a new run unless it continues the previous frame in the same source.
+        new_run = np.ones(start.size, dtype=bool)
+        new_run[1:] = (start[1:] != start[:-1] + length[:-1]) | (src[1:] != src[:-1])
+        first = np.flatnonzero(new_run)
+        run_len = np.add.reduceat(length, first)
+        run_src = src[first]
+        run_pos = start[first] - cum[run_src]  # source-relative
+        for i, pos, remaining in zip(
+            run_src.tolist(), run_pos.tolist(), run_len.tolist(), strict=True
+        ):
+            s = sources[i]
+            while remaining:
+                piece = buf[: min(remaining, len(buf))]
+                got = os.preadv(s.fd, [piece], int(s.base) + pos)
+                if got == 0:
+                    raise ValueError(
+                        f"copy_frames: payload source {i} ({s.path}) ends {pos} bytes into its "
+                        f"region, short of its {int(s.length)}-byte length"
+                    )
+                chunk = piece[:got]
+                out.write(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
+                pos += got
+                remaining -= got
+    return hasher.hexdigest() if hasher is not None else None
+
+
 def _sort_key(col, sort_order, *, group_label=False):
     """Ordering key for a sort column, matching the shard writer's ``_key`` exactly.
 
@@ -302,7 +388,7 @@ def _resolve_storage_order(obs, row_nnz, group_by, reference, sort_within_group,
     Ungrouped -> identity permutation, no groups record."""
     # FIRST -- before the group_by is None early return below, or a sort knob passed WITHOUT
     # group_by is never checked. This one call covers every cell writer: _resolve_storage_order's
-    # only callers are write_cell_archive and _reorder_and_finalize, the shared tail of
+    # only callers are write_cell_archive and _pack_cell_from_sources, the shared tail of
     # CellArchiveWriter.finalize and concat_cell_archives (#261).
     grouping.validate_sort_params(
         group_by=group_by, sort_within_group=sort_within_group, sort_order=sort_order
@@ -314,8 +400,8 @@ def _resolve_storage_order(obs, row_nnz, group_by, reference, sort_within_group,
         return np.arange(n, dtype=np.int64), None
     if group_by not in obs.columns:
         raise ValueError(f"group_by column {group_by!r} not found in obs.")
-    # Preflight, before any destructive step on the DESTINATION (the os.replace / reorder /
-    # unlink / pack all live further down in _reorder_and_finalize): a column holding BOTH a
+    # Preflight, before any destructive step on the DESTINATION (the packed-file write lives
+    # further down in _pack_cell_from_sources): a column holding BOTH a
     # literal 'nan' and missing values normalizes to ONE merged group, so read_group('nan')
     # would silently return both populations. Deliberately here and not in plan_group_shards --
     # the shard writers reach the planner only after overwrite=True has already deleted the
@@ -459,6 +545,31 @@ def _resolve_push_codec(value_dtype, codec, data_dtype):
     if resolved_codec == fmt.CODEC_PFORDELTA:
         return resolved_codec, "uint32", fmt.SCHEMA_VERSION, fmt.PYFASTPFOR_CODEC
     return resolved_codec, on_disk, fmt.SCHEMA_VERSION_ZSTD, None
+
+
+def _sha256_update_fd(hasher, fd, path, start, length) -> None:
+    """Update ``hasher`` with bytes ``[start, start + length)`` of the open file ``fd`` (named
+    ``path`` in errors), reading with positioned reads."""
+    pos = start
+    remaining = length
+    while remaining:
+        chunk = os.pread(fd, min(remaining, _COPY_PIECE_BYTES), pos)
+        if not chunk:
+            raise OSError(
+                f"{path} ends {pos} bytes in, short of the {start + length} bytes to hash"
+            )
+        hasher.update(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+
+
+def _sha256_update(hasher, path, start, length) -> None:
+    """Update ``hasher`` with bytes ``[start, start + length)`` of the file at ``path``."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        _sha256_update_fd(hasher, fd, path, start, length)
+    finally:
+        os.close(fd)
 
 
 def _hash_file(path):
@@ -614,16 +725,96 @@ def _stream_encode_block_python(
     return lens, int(Xb.nnz), block_max
 
 
-def _clear_cell_staging(tmpd) -> None:
-    """Discard a rejected attempt's staging before retrying with another codec (#216 review).
+def _frame_past_cellstream():
+    """``(stacklevel, frame)``: the ``stacklevel`` with which the CALLER of this function
+    attributes a warning to the first frame outside cellstream, and that frame -- the user's
+    line, however many cellstream frames lie between: ``write_sharded`` -> ``write_cell_archive``,
+    ``CellArchiveWriter.__exit__`` -> ``abort``. Python 3.12's
+    ``warnings.warn(skip_file_prefixes=...)`` does this; 3.11 has no equivalent.
 
-    Sweeps every x_payload* artifact: the payload itself, per-worker `.part{N}` files (the Rust
-    encoders remove those only on their SUCCESS path -- a rejected value returns Err before that
-    cleanup), and the streaming reorder staging `x_payload_staging(.part*)` -- a rejected streaming
-    attempt appends blocks and leaves them behind. Not archive corruption (packed/writer.py
-    hardcodes the layout='cell' member list; it does not glob) but, at 6.5B nnz, GBs of dead
-    staging that would otherwise sit on disk for the whole re-encode. The worker count is not
-    knowable here, so the artifacts are globbed rather than enumerated.
+    A frame is told apart by the module its code runs in (``f_globals["__name__"]``), not by
+    its file: that holds for a sourceless or relocated install, and code run from ``<stdin>``
+    or ``exec`` is the user's wherever the current directory is. ``contextlib``'s frames are
+    skipped too: an ``ExitStack`` that exits a ``CellArchiveWriter`` calls its ``__exit__`` from
+    there, and the line to name is the user's ``with``."""
+    frame = sys._getframe(1)
+    level = 1
+    while frame is not None:
+        module = frame.f_globals.get("__name__") or ""
+        if not (module.partition(".")[0] == "cellstream" or module == "contextlib"):
+            break
+        frame = frame.f_back
+        level += 1
+    return level, frame
+
+
+def _discard_staging(path: Path, *, written: bool) -> None:
+    """Remove a layout='cell' write's staging directory; warn instead of raising if it stays.
+
+    Called by ``write_cell_archive``, ``CellArchiveWriter`` and ``concat_cell_archives`` when a
+    write ends, whether or not it succeeded. Raising would replace the write's own outcome: an
+    archive that was written would be reported as an error, and a write that failed would lose
+    its exception to the cleanup's. So a directory that cannot be removed -- on NFS, for example,
+    while a file in it is still open (the ``.nfs*`` silly-rename) -- is named in a warning, since
+    by default it sits in the output directory, where it can be published by mistake
+    (ArcInstitute/cellstream#2). The warning says whether the archive was ``written`` and is
+    attributed to the user's call.
+
+    A warnings filter that turns it into an exception (``-W error``) is obeyed only after a write
+    that succeeded. After one that did not, an exception of the write's own is usually in flight
+    -- possibly handed to ``__exit__`` by an ``ExitStack`` rather than being handled anywhere,
+    where nothing here can see it -- and raising would replace it. The message then becomes a
+    note on the exception being handled, if there is one, and is shown through
+    ``warnings.showwarning`` otherwise, so that it is never dropped.
+    """
+    try:
+        shutil.rmtree(path)
+        return
+    except OSError as exc:
+        reason = str(exc)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return  # gone after all
+    except OSError:
+        pass  # cannot tell whether it is gone, so report it as left behind
+    outcome = "The archive was written" if written else "The write did not complete"
+    message = (
+        f"layout='cell': could not remove the write staging directory {path} ({reason}). "
+        f"{outcome}. Delete that directory before publishing the directory it is in, or "
+        f"pass tmp_dir=... to stage somewhere that is not published."
+    )
+    _warn_left_behind(message, written=written)
+
+
+def _warn_left_behind(message, *, written: bool) -> None:
+    """Warn ``message`` about a write's leftover at the user's call, by ``_discard_staging``'s
+    rules for a filter that makes the warning an error."""
+    level, frame = _frame_past_cellstream()
+    where = ("sys", 1) if frame is None else (frame.f_code.co_filename, frame.f_lineno)
+    del frame
+    # Called outside every `except` of the cleanup, so that an escalated warning's __context__ is
+    # the exception the caller is handling, if any -- not the cleanup's own error.
+    try:
+        warnings.warn(message, UserWarning, stacklevel=level)
+    except Warning as escalated:  # a filter made it an error, e.g. -W error
+        if written:
+            raise
+        if escalated.__context__ is not None:
+            escalated.__context__.add_note(message)
+        else:
+            warnings.showwarning(message, UserWarning, *where)
+
+
+def _clear_cell_staging(tmpd) -> None:
+    """Discard a rejected attempt's staging before retrying with another codec.
+
+    Removes the payload (empty or absent after a rejected in-memory encode; the earlier blocks' frames after
+    a rejected streaming encode without groups), the streaming reorder staging `x_payload_staging`
+    (the earlier blocks' frames after a rejected streaming encode with groups), the offsets, and
+    the indptr. Not archive corruption (packed/writer.py hardcodes the layout='cell' member list;
+    it does not glob) but, at 6.5B nnz, GBs of dead staging that would otherwise sit on disk for
+    the whole re-encode.
     """
     tmpd = Path(tmpd)
     for extra in tmpd.glob(f"{fmt.PAYLOAD}*"):
@@ -1061,7 +1252,12 @@ def _build_cell_manifest(
     indices_canonical,
 ):
     """The layout=cell manifest schema — ONE source of truth for write_cell_archive,
-    CellArchiveWriter, and concat. writer_kind stays 'cell' for all (byte-identity)."""
+    CellArchiveWriter, and concat. writer_kind stays 'cell' for all (byte-identity).
+
+    Each call draws a fresh ``edit_token`` (#354), so an archive written again at the same path
+    never carries the token a store read from the archive it replaced, and that store's edits are
+    refused. Two writes of one input therefore differ in it, as they do in ``created_at``; the
+    token's length is fixed, so their manifests and footers keep the same lengths."""
     return {
         "schema_version": schema_version,
         "layout": fmt.LAYOUT_CELL,
@@ -1082,7 +1278,45 @@ def _build_cell_manifest(
         "indices_canonical": bool(indices_canonical),
         "writer_fingerprint": {"cellstream_version": _cellstream_version, "writer_kind": "cell"},
         "created_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        EDIT_TOKEN: new_edit_token(),
     }
+
+
+def _write_cell_metadata_files(
+    tmpd,
+    *,
+    obs_storage,
+    var,
+    uns,
+    groups_record,
+    n_obs,
+    n_vars,
+    obsm=None,
+    varm=None,
+    obsp=None,
+    varp=None,
+) -> None:
+    """obs.parquet, header.h5ad and (when grouped) groups.json into tmpd.
+    obsm/varm/obsp/varp (cell-axis fields already permuted to storage order by the caller, #229) are
+    stored in header.h5ad. The push writer (CellArchiveWriter) passes none, and so does concat with
+    annotations="drop" -> empty/None is byte-identical to omitting them, so those writes store
+    X/obs/var/uns only."""
+    header.write_obs_parquet(obs_storage, tmpd / fmt.OBS)
+    hdr = ad.AnnData(
+        X=sp.csr_matrix((n_obs, n_vars), dtype="float32"),
+        obs=obs_storage,
+        var=var,
+        uns=uns,
+        obsm=(obsm or None),
+        varm=(varm or None),
+    )
+    for k, v in (obsp or {}).items():
+        hdr.obsp[k] = v
+    for k, v in (varp or {}).items():
+        hdr.varp[k] = v
+    header.write_header(hdr, tmpd / fmt.HEADER)
+    if groups_record is not None:
+        (tmpd / fmt.GROUPS).write_text(json.dumps(groups_record))
 
 
 def _write_cell_members_and_pack(
@@ -1101,34 +1335,27 @@ def _write_cell_members_and_pack(
     varp=None,
 ):
     """Write obs.parquet + header.h5ad + groups.json + manifest.json into tmpd, then pack().
-    Assumes tmpd already holds x_payload / x_offsets / x_indptr. pack() is atomic (tmp->rename).
-    obsm/varm/obsp/varp (cell-axis fields already permuted to storage order by the caller, #229) are
-    stored in header.h5ad; the push (CellArchiveWriter) and concat writers pass none -> empty/None is
-    byte-identical to omitting them, so those writers still store X/obs/var/uns only."""
-    header.write_obs_parquet(obs_storage, tmpd / fmt.OBS)
-    n_obs, n_vars = int(manifest["n_obs_total"]), int(manifest["n_vars"])
-    hdr = ad.AnnData(
-        X=sp.csr_matrix((n_obs, n_vars), dtype="float32"),
-        obs=obs_storage,
+    Assumes tmpd already holds x_payload / x_offsets / x_indptr. pack() is atomic (tmp->rename)."""
+    _write_cell_metadata_files(
+        tmpd,
+        obs_storage=obs_storage,
         var=var,
         uns=uns,
-        obsm=(obsm or None),
-        varm=(varm or None),
+        groups_record=groups_record,
+        n_obs=int(manifest["n_obs_total"]),
+        n_vars=int(manifest["n_vars"]),
+        obsm=obsm,
+        varm=varm,
+        obsp=obsp,
+        varp=varp,
     )
-    for k, v in (obsp or {}).items():
-        hdr.obsp[k] = v
-    for k, v in (varp or {}).items():
-        hdr.varp[k] = v
-    header.write_header(hdr, tmpd / fmt.HEADER)
-    if groups_record is not None:
-        (tmpd / fmt.GROUPS).write_text(json.dumps(groups_record))
     dump_manifest(tmpd / fmt.MANIFEST, manifest)
     _pack_directory(tmpd, out_path, overwrite=overwrite, _delete_sources=True)
 
 
-def _reorder_and_finalize(
+def _pack_cell_from_sources(
     tmpd,
-    staging,
+    sources,
     in_offsets,
     row_nnz,
     *,
@@ -1144,87 +1371,133 @@ def _reorder_and_finalize(
     out_path,
     overwrite,
     payload_checksum,
+    member_sha256,
     obsm=None,
     varm=None,
     obsp=None,
     varp=None,
-):
-    """Shared tail for CellArchiveWriter.finalize and concat: plan storage order from obs, reorder
-    frames (or identity os.replace), write offsets/indptr, then build manifest + write members + pack.
-    RAM O(n_obs); reorder_frames streams over the mmap. Byte-identical to write_cell_archive by
-    reusing the same planner + reorder_frames + manifest/members writers.
+    inplace=None,
+    inplace_sha256=None,
+) -> dict[str, str] | None:
+    """Shared tail for CellArchiveWriter.finalize and concat: plan storage order from obs, then
+    write the packed archive at ``out_path`` in one pass. The frames of ``sources``
+    (``_PayloadSource`` regions whose concatenation is the input-order payload) go first: copied in
+    storage order into the packed tmp file, or left where they lie when ``inplace`` applies
+    (below). Then x_offsets and x_indptr from memory, then the metadata members, which are first
+    written to ``tmpd``. RAM O(n_obs). Byte-identical to
+    write_cell_archive by reusing the same planner, frame order and manifest/members writers.
+
+    ``inplace`` is a live ``_PackedFileWriter`` whose temp file already holds the payload of
+    ``sources`` right after its head block. When the storage order is the input order, that payload
+    becomes the ``x_payload`` member where it lies, with no payload byte copied; ``inplace_sha256``
+    is its sha256 hex if the caller has it, else it is re-read when a digest is needed. The caller
+    owns ``inplace``: it is committed here only in that case, and never removed here.
+
+    Returns ``{member name: sha256 hex}`` in footer order when ``member_sha256``, else None.
 
     Cell-axis annotations (``obsm``/``obsp``), when given, are permuted to storage order here -- the
     one place ``perm`` exists; ``varm``/``varp`` (feature axis) pass through untouched. Callers that
     store none (CellArchiveWriter) leave all four ``None``, which is byte-identical to omitting
     them (#237)."""
-    from ._rust_dispatch import reorder_frames
+    from ._rust_dispatch import copy_frames
 
     in_offsets = np.asarray(in_offsets, dtype=np.int64)
     row_nnz = np.asarray(row_nnz, dtype=np.int64)
     perm, groups_record = _resolve_storage_order(
         obs, row_nnz, group_by, reference, sort_within_group, sort_order
     )
-    payload = tmpd / fmt.PAYLOAD
     n = len(obs)
+    # Every path, before any byte is written (#234): the copy trusts in_offsets, so a corrupt
+    # offsets sidecar (non-monotonic / not starting at 0 / wrong length / truncated payload) must
+    # fail here instead of byte-copying into a broken archive.
+    _validate_in_offsets(in_offsets, sum(int(s.length) for s in sources), n_obs=n)
     is_identity = perm.size == n and bool(np.array_equal(perm, np.arange(n, dtype=np.int64)))
     if is_identity:
-        # #234 (Copilot/Gemini #230): the identity fast-path skips reorder_frames -- and therefore
-        # its in_offsets guards. Enforce the SAME canonical guards here so concat of a part with a
-        # corrupt offsets sidecar (non-monotonic / not starting at 0 / wrong length / truncated
-        # payload) fails loud instead of byte-copying into a broken archive. n_obs pins the frame
-        # count the identity path can't get from reorder_frames' perm-length check.
-        staged_len = _file_size(staging)
-        _validate_in_offsets(in_offsets, staged_len, n_obs=n)
-        if Path(staging) != payload:
-            os.replace(staging, payload)
         offsets_arr = in_offsets
     else:
-        offsets_arr = reorder_frames(staging, payload, in_offsets, perm)
-        Path(staging).unlink(missing_ok=True)
-    offsets_arr.astype(np.int64).tofile(tmpd / fmt.OFFSETS)
-    np.concatenate([[0], np.cumsum(row_nnz[perm])]).astype(np.int64).tofile(tmpd / fmt.INDPTR)
-    payload_sha256 = _hash_file(payload) if payload_checksum else None
-
-    manifest = _build_cell_manifest(
-        schema_version=codec_meta["schema_version"],
-        codec=codec_meta["codec"],
-        n_obs=n,
-        n_vars=n_vars,
-        total_nnz=codec_meta["total_nnz"],
-        value_dtype=codec_meta["value_dtype"],
-        index_dtype=codec_meta["index_dtype"],
-        x_data_dtype_min=codec_meta["x_data_dtype_min"],
-        pyfastpfor_codec=codec_meta["pyfastpfor_codec"],
-        group_by=group_by,
-        reference=(groups_record or {}).get("reference"),
-        sort_within_group=sort_within_group,
-        sort_order=sort_order,
-        payload_sha256=payload_sha256,
-        indices_canonical=codec_meta["indices_canonical"],
-    )
-    # Cell-axis annotations reach storage order HERE -- the one place `perm` exists (#237).
-    # is_identity is ALREADY computed above for the payload fast path, so this gate is free, and it
-    # is strictly stronger than write_cell_archive's `groups_record is None` (#240): it also skips
-    # the no-op reindex when a GROUPED write happens to resolve to the identity perm.
+        # in_offsets is validated non-decreasing above, so np.diff cannot wrap.
+        offsets_arr = np.concatenate([[0], np.cumsum(np.diff(in_offsets)[perm])]).astype(np.int64)
+    indptr = np.concatenate([[0], np.cumsum(row_nnz[perm])]).astype(np.int64)
+    # is_identity is strictly stronger than write_cell_archive's `groups_record is None` (#240): it
+    # also skips the no-op reindex when a GROUPED write resolves to the identity perm.
     # permute_cell_axis_fields(_, _, None) returns shallow dict copies -> byte-identical output.
     obsm_perm, obsp_perm = header.permute_cell_axis_fields(
         obsm or {}, obsp or {}, None if is_identity else perm
     )
-    _write_cell_members_and_pack(
+    _write_cell_metadata_files(
         tmpd,
         obs_storage=obs.iloc[perm].copy(),
         var=var,
         uns=uns,
+        groups_record=groups_record,
+        n_obs=int(n),
+        n_vars=int(n_vars),
         obsm=obsm_perm,
         varm=varm or {},
         obsp=obsp_perm,
         varp=varp or {},
-        groups_record=groups_record,
-        manifest=manifest,
-        out_path=out_path,
-        overwrite=overwrite,
     )
+
+    (payload_name, payload_role), (offsets_name, offsets_role), (indptr_name, indptr_role) = (
+        _CELL_DATA_MEMBERS
+    )
+    if is_identity and inplace is not None:
+        # Here, where the other branch's _PackedFileWriter makes the same check.
+        if Path(out_path).exists() and not overwrite:
+            raise ArchiveExistsError(f"{out_path} already exists. Pass overwrite=True.")
+        inplace.hash_members = member_sha256
+        writer = contextlib.nullcontext(inplace)
+    else:
+        writer = _PackedFileWriter(out_path, overwrite=overwrite, hash_members=member_sha256)
+    with writer as pw:
+        if pw is inplace:
+            digest = inplace_sha256
+            if digest is None and (payload_checksum or member_sha256):
+                hasher = hashlib.sha256()
+                for s in sources:
+                    _sha256_update_fd(hasher, s.fd, s.path, s.base, s.length)
+                digest = hasher.hexdigest()
+            # _validate_in_offsets checked that this length is in_offsets[-1].
+            _, digest = pw.add_appended(
+                payload_name, payload_role, sum(int(s.length) for s in sources), digest
+            )
+        else:
+            length, digest = pw.add_region(
+                payload_name,
+                payload_role,
+                lambda fh: copy_frames(
+                    fh, sources, in_offsets, perm, compute_sha256=payload_checksum or member_sha256
+                ),
+            )
+            if length != int(offsets_arr[-1]):
+                raise ValueError(
+                    f"copy_frames wrote {length} payload bytes, expected {int(offsets_arr[-1])}"
+                )
+        pw.add_bytes(
+            offsets_name, offsets_role, memoryview(np.ascontiguousarray(offsets_arr)).cast("B")
+        )
+        pw.add_bytes(indptr_name, indptr_role, memoryview(np.ascontiguousarray(indptr)).cast("B"))
+        manifest = _build_cell_manifest(
+            schema_version=codec_meta["schema_version"],
+            codec=codec_meta["codec"],
+            n_obs=n,
+            n_vars=n_vars,
+            total_nnz=codec_meta["total_nnz"],
+            value_dtype=codec_meta["value_dtype"],
+            index_dtype=codec_meta["index_dtype"],
+            x_data_dtype_min=codec_meta["x_data_dtype_min"],
+            pyfastpfor_codec=codec_meta["pyfastpfor_codec"],
+            group_by=group_by,
+            reference=(groups_record or {}).get("reference"),
+            sort_within_group=sort_within_group,
+            sort_order=sort_order,
+            payload_sha256=digest if payload_checksum else None,
+            indices_canonical=codec_meta["indices_canonical"],
+        )
+        dump_manifest(tmpd / fmt.MANIFEST, manifest)
+        for name, role, _, _, path in _metadata_members(tmpd):
+            pw.add_file(name, role, path)
+        return pw.commit()
 
 
 def write_cell_archive(
@@ -1245,12 +1518,12 @@ def write_cell_archive(
     block_size: int | None = None,
     tmp_dir: str | Path | None = None,
 ) -> None:
-    """Write a cell source to a layout=cell .shad file.
+    """Write a cell source to a layout=cell ``.csad`` file.
 
     ``adata`` may be an in-memory :class:`~anndata.AnnData`, a path to a backed-readable
     ``.h5ad`` (**CSR** X streams via ``BackedH5adSource``; a **dense** X -- any HDF5 2-D
     Dataset, including files without ``encoding-type`` -- streams via ``DenseH5adSource``,
-    #225), or an existing layout=cell ``.shad`` path /
+    #225), or an existing layout=cell ``.csad`` path /
     :class:`~cellstream.cell.reader.CellStore` (the codec-migration / re-encode case). The
     streaming sources read contiguous input-order row blocks instead of materialising the
     whole matrix, so peak RAM is O(block) rather than O(nnz). An in-memory ``AnnData`` always
@@ -1260,8 +1533,11 @@ def write_cell_archive(
     codec
         ``None`` (default) auto-selects: integer counts -> ``"pfordelta"`` (the fast
         default), genuine non-integer floats -> ``"zstd"``. ``"pfordelta"`` on float data
-        raises. ``"zstd"`` is opt-in for integer counts (smaller on dense cells) and stores
-        floats. pfordelta archives are ``schema_version`` 5; zstd archives are 6.
+        stores the values as integer counts if each is a whole number from 0 to
+        ``2**32 - 1``, and raises ``ValueError`` once the encoder finds one that is not; with
+        ``data_dtype`` also given, it raises before encoding. ``"zstd"`` is opt-in for integer
+        counts (smaller on dense cells) and stores floats. pfordelta archives are
+        ``schema_version`` 5; zstd archives are 6.
     data_dtype
         On-disk **float** width for ``codec="zstd"`` genuine-float data:
         ``None`` (default) preserves the input width (f64 -> ``"float64"``, else
@@ -1295,7 +1571,13 @@ def write_cell_archive(
         Scratch directory for the write staging area. Defaults to ``out_path.parent``
         (**not** ``TMPDIR``/``/tmp``): a grouped streaming write holds staging + final
         payload (~2x payload) there, and the output filesystem must hold the finished
-        archive anyway, whereas ``/tmp`` typically cannot hold even 1x payload.
+        archive anyway, whereas ``/tmp`` typically cannot hold even 1x payload. The staging
+        directory, ``cellstream_cell_*``, is removed when the write ends, whether or not it
+        succeeded. If it cannot be removed -- on NFS, for example, while a file in it is still
+        open -- the write warns with its path instead of raising, and it stays; so does the
+        staging of a process that was killed. If ``out_path.parent`` is itself published or
+        listed as output, point ``tmp_dir`` somewhere else to keep such leftovers out of it
+        (ArcInstitute/cellstream#2).
     """
     out_path = Path(out_path)
     if out_path.exists() and not overwrite:
@@ -1362,9 +1644,13 @@ def write_cell_archive(
             # existed, which is why this only surfaces now.
             tmp_base = Path(tmp_dir) if tmp_dir is not None else out_path.parent
             tmp_base.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="cellstream_cell_", dir=str(tmp_base)) as tmpd:
-                tmpd = Path(tmpd)
-
+            # Not tempfile.TemporaryDirectory: its cleanup raises when the removal fails, which on
+            # NFS (ArcInstitute/cellstream#2) turned an archive that was written into an error,
+            # and replaced the exception of a write that failed. _discard_staging warns instead,
+            # attributed to this function's caller.
+            tmpd = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=str(tmp_base)))
+            written = False
+            try:
                 # Encode OPTIMISTICALLY as the integer codec and let the encoder be the oracle:
                 # it already determines integrality per value, for free, fused into its loop. Asking
                 # up front instead cost an O(nnz) scan -- 86% of the write (146.8s -> 16.0s) and
@@ -1466,5 +1752,8 @@ def write_cell_archive(
                     out_path=out_path,
                     overwrite=overwrite,
                 )
+                written = True
+            finally:
+                _discard_staging(tmpd, written=written)
         finally:
             source.close()

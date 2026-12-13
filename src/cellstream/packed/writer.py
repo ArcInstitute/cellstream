@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
+import json
 import os
 import shutil
 import struct
@@ -12,17 +15,54 @@ from pathlib import Path
 
 from cellstream import header as _header
 from cellstream import lock
-from cellstream.errors import ArchiveExistsError
-from cellstream.manifest import load_manifest, shard_filename
+from cellstream.errors import ArchiveChangedError, ArchiveExistsError
+from cellstream.manifest import (
+    EDIT_TOKEN,
+    encode_manifest,
+    load_manifest,
+    new_edit_token,
+    shard_filename,
+)
 from cellstream.packed import format as fmt
 from cellstream.packed.reader import PackedArchive, _apply_recovery
 
+
+class _NoCheck:
+    """The default of the metadata edits' ``expected_token``: the caller read no edit token, so
+    the edit compares none (#354). Not ``None``, which is the token of an archive that has none."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "<no check>"
+
+
+_NO_CHECK = _NoCheck()
+
 # Metadata members, in tail order. groups.json is optional.
 _METADATA_ORDER = ("header.h5ad", "obs.parquet", "manifest.json", "groups.json")
+_METADATA_ROLES = {
+    "header.h5ad": "header",
+    "obs.parquet": "obs",
+    "manifest.json": "manifest",
+    "groups.json": "groups",
+}
+# The cell layout's three immutable data members (name, role), in footer order.
+_CELL_DATA_MEMBERS = (("x_payload", "payload"), ("x_offsets", "offsets"), ("x_indptr", "indptr"))
 # Roles that live in the immutable (pre-shard_region_end) region and are deleted
 # when packing writer-native temp dirs: v2 shards, plus the cell layout's payload/
 # offsets/indptr data members.
 _IMMUTABLE_ROLES = frozenset({"shard", "payload", "offsets", "indptr"})
+_COPY_CHUNK = 1 << 20
+
+
+def _metadata_members(dir_path: Path) -> list[tuple[str, str, None, None, Path]]:
+    """The metadata members present in dir_path, in _METADATA_ORDER."""
+    return [
+        (name, _METADATA_ROLES[name], None, None, dir_path / name)
+        for name in _METADATA_ORDER
+        if (dir_path / name).exists()
+    ]
 
 
 def _enumerate_members(dir_path: Path):
@@ -36,23 +76,8 @@ def _enumerate_members(dir_path: Path):
     out = []
     if man.get("layout") == "cell":
         # Flat per-cell store: three immutable data members, then the metadata tail.
-        for name, role in (
-            ("x_payload", "payload"),
-            ("x_offsets", "offsets"),
-            ("x_indptr", "indptr"),
-        ):
-            out.append((name, role, None, None, dir_path / name))
-        roles = {
-            "header.h5ad": "header",
-            "obs.parquet": "obs",
-            "manifest.json": "manifest",
-            "groups.json": "groups",
-        }
-        for name in _METADATA_ORDER:
-            p = dir_path / name
-            if p.exists():
-                out.append((name, roles[name], None, None, p))
-        return out
+        out = [(name, role, None, None, dir_path / name) for name, role in _CELL_DATA_MEMBERS]
+        return out + _metadata_members(dir_path)
     if man.get("schema_version") == 4:
         for key, md in man["matrices"].items():
             for i in range(man["n_shards"]):
@@ -80,30 +105,43 @@ def _enumerate_members(dir_path: Path):
         for i in range(man["n_shards"]):
             fn = shard_filename(man, i)
             out.append((fn, "shard", i, None, dir_path / fn))
-    roles = {
-        "header.h5ad": "header",
-        "obs.parquet": "obs",
-        "manifest.json": "manifest",
-        "groups.json": "groups",
-    }
-    for name in _METADATA_ORDER:
-        p = dir_path / name
-        if p.exists():
-            out.append((name, roles[name], None, None, p))
-    return out
+    return out + _metadata_members(dir_path)
 
 
-def _write_member(out, src_path: Path, *, delete_after: bool) -> tuple[int, int]:
-    """Pad ``out`` to alignment, copy ``src_path`` into it, return (offset, length)."""
+def _pad_to_alignment(out) -> int:
+    """Zero-pad ``out`` to fmt.align_up(out.tell()); return the aligned offset."""
     pos = out.tell()
     pad = fmt.align_up(pos) - pos
     if pad:
         out.write(b"\x00" * pad)
-    offset = out.tell()
+    return pos + pad
+
+
+def _write_footer_and_trailer(out, footer_members, shard_region_end) -> None:
+    """serialize_footer + pack_trailer, written at ``out``'s position."""
+    footer_offset = out.tell()
+    fbuf = fmt.serialize_footer(footer_members, shard_region_end=shard_region_end)
+    out.write(fbuf)
+    out.write(
+        fmt.pack_trailer(
+            footer_offset=footer_offset,
+            footer_length=len(fbuf),
+            shard_region_end=shard_region_end,
+            footer_crc32=fmt.footer_crc32(fbuf),
+        )
+    )
+
+
+def _write_member(out, src_path: Path, *, delete_after: bool, hasher=None) -> tuple[int, int]:
+    """Pad ``out`` to alignment, copy ``src_path`` into it, return (offset, length).
+    ``hasher`` (a hashlib object), when given, is updated with every byte copied."""
+    offset = _pad_to_alignment(out)
     with src_path.open("rb") as fh:
-        shutil.copyfileobj(fh, out, length=1 << 20)
-    # The bytes ACTUALLY copied, never src_path.stat().st_size (#305). copyfileobj's `length` is a
-    # buffer size, not a byte limit, so it always copies the whole file -- while a path stat on an
+        while chunk := fh.read(_COPY_CHUNK):
+            out.write(chunk)
+            if hasher is not None:
+                hasher.update(chunk)
+    # The bytes ACTUALLY copied, never src_path.stat().st_size (#305). A path stat on an
     # attribute-caching network filesystem (WekaFS on every Arc store, and NFS) can read a
     # stale-SHORT st_size right after the member was written. Recording that value writes a footer
     # entry SHORTER than the member really is: a packed archive that reports a successful write and
@@ -115,6 +153,139 @@ def _write_member(out, src_path: Path, *, delete_after: bool) -> tuple[int, int]
     if delete_after:
         src_path.unlink()
     return offset, length
+
+
+class _PackedFileWriter:
+    """Write one packed container front to back into ``<dst>.<pid>.<uuid4 hex>.tmp`` (opened
+    ``"xb"``, next to ``dst``); ``commit()`` writes footer + trailer, fsyncs and publishes it with
+    ``os.replace``. Leaving the ``with`` block without ``commit()`` -- any exception,
+    KeyboardInterrupt included -- removes the tmp file.
+
+    ``hash_members=True`` makes ``commit()`` return ``{member name: sha256 hex}`` in footer order,
+    each digest computed from the bytes as they are written, except for a member recorded with
+    ``add_appended``, whose digest the caller supplies. It is a plain attribute, so a caller that
+    learns the setting late can set it before the first member is added.
+    """
+
+    def __init__(self, dst_file, *, overwrite: bool = False, hash_members: bool = False):
+        self.dst = Path(dst_file)
+        if self.dst.exists() and not overwrite:
+            raise ArchiveExistsError(f"{self.dst} already exists. Pass overwrite=True.")
+        # Create the destination parent (e.g. an output path /new/path/a.shad),
+        # matching header.write_header / v2.writer.write_v2_archive.
+        self.dst.parent.mkdir(parents=True, exist_ok=True)
+        # Per-call staging name. A fixed "<dst>.tmp" is shared by any two writers targeting the
+        # same output: both open it "wb", interleave, and whichever renames first publishes an
+        # inode the other is still writing into -- observed to publish one job's data under the
+        # other job's name (#280 item 5). pid + a FULL uuid4 (not a 32-bit prefix) makes that
+        # structurally impossible, and "xb" (O_EXCL) turns any residual collision into a raise
+        # instead of the silent truncation this is fixing. Explicit name rather than
+        # tempfile.mkstemp: mkstemp creates 0600 and os.replace would carry that mode onto the
+        # published archive, whereas "xb" creates with 0o666 & ~umask exactly like "wb".
+        self.tmp = self.dst.parent / f"{self.dst.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        self.hash_members = hash_members
+        self.payload_start: int | None = None
+        self._members: list[dict] = []
+        self._digests: list[str | None] = []
+        self._shard_region_end: int | None = None
+        self._out = None
+        self._committed = False
+
+    def __enter__(self) -> _PackedFileWriter:
+        # An "xb" collision raises FileExistsError here, before this writer owns the file, so
+        # nothing is removed. Python does not call __exit__ when __enter__ raises, so a failure
+        # after the open cleans up here. BaseException: a KeyboardInterrupt must not strand the
+        # file either (#280 item 3).
+        self._out = self.tmp.open("xb", buffering=1 << 20)
+        try:
+            self._out.write(fmt.HEAD_MAGIC)
+            self._out.write(struct.pack("<H", fmt.CONTAINER_VERSION))
+            self._out.write(b"\x00" * (fmt.HEAD_BLOCK_SIZE - self._out.tell()))
+            # On disk now, so a payload appended through another handle lands after the head block.
+            self._out.flush()
+            self.payload_start = self._out.tell()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                self._out.close()
+            with contextlib.suppress(OSError):
+                self.tmp.unlink()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            # After commit() the file is already closed (commit reports its own close error).
+            # Otherwise it is uncommitted and removed next, so a close error (a full-disk flush)
+            # must not replace the exception in flight or fail a clean exit.
+            with contextlib.suppress(OSError):
+                self._out.close()
+        finally:
+            if not self._committed:
+                with contextlib.suppress(OSError):
+                    self.tmp.unlink()
+        return False
+
+    def _record(self, name, role, offset, length, digest, shard_idx=None, matrix=None) -> None:
+        entry = {"name": name, "role": role, "offset": offset, "length": length}
+        if shard_idx is not None:
+            entry["shard_idx"] = shard_idx
+        if matrix is not None:
+            entry["matrix"] = matrix
+        self._members.append(entry)
+        self._digests.append(digest)
+        if role not in _IMMUTABLE_ROLES and self._shard_region_end is None:
+            self._shard_region_end = offset
+
+    def add_file(self, name, role, path, *, delete_after=False, shard_idx=None, matrix=None):
+        """Append the file at ``path`` as a member."""
+        hasher = hashlib.sha256() if self.hash_members else None
+        offset, length = _write_member(
+            self._out, Path(path), delete_after=delete_after, hasher=hasher
+        )
+        digest = hasher.hexdigest() if hasher is not None else None
+        self._record(name, role, offset, length, digest, shard_idx, matrix)
+
+    def add_bytes(self, name, role, data) -> None:
+        """Append ``data`` (any C-contiguous bytes-like object) as a member."""
+        offset = _pad_to_alignment(self._out)
+        self._out.write(data)
+        length = self._out.tell() - offset
+        digest = hashlib.sha256(data).hexdigest() if self.hash_members else None
+        self._record(name, role, offset, length, digest)
+
+    def add_region(self, name, role, fill) -> tuple[int, str | None]:
+        """Append a member whose bytes ``fill(out)`` writes at ``out``'s position; ``fill``
+        returns the sha256 hex of those bytes, or None. Returns (length, that digest)."""
+        offset = _pad_to_alignment(self._out)
+        digest = fill(self._out)
+        length = self._out.tell() - offset
+        self._record(name, role, offset, length, digest if self.hash_members else None)
+        return length, digest
+
+    def add_appended(self, name, role, length, digest) -> tuple[int, str | None]:
+        """Record as the first member the ``length`` bytes that another handle appended right after
+        the head block; ``digest`` is their sha256 hex, or None. Reads and measures nothing: the
+        caller sized the bytes through an fd, because a path stat can report a stale-short size.
+        Returns (length, digest)."""
+        if self._members:
+            raise RuntimeError("add_appended: the appended bytes must be the first member")
+        self._out.seek(self.payload_start + length)
+        self._record(name, role, self.payload_start, length, digest if self.hash_members else None)
+        return length, digest
+
+    def commit(self) -> dict[str, str] | None:
+        """Footer + trailer, fsync, close, then ``os.replace`` onto ``dst``."""
+        out = self._out
+        sre = self._shard_region_end if self._shard_region_end is not None else out.tell()
+        _write_footer_and_trailer(out, self._members, sre)
+        out.flush()
+        os.fsync(out.fileno())
+        out.close()
+        os.replace(self.tmp, self.dst)
+        self._committed = True
+        if not self.hash_members:
+            return None
+        return {m["name"]: d for m, d in zip(self._members, self._digests, strict=True)}
 
 
 def _pack_directory(
@@ -129,73 +300,19 @@ def _pack_directory(
     ``_delete_sources``: delete each shard source file immediately after it is
     appended (used by the writer-native path on a temp dir to bound disk use).
     """
-    src_dir = Path(src_dir)
-    dst_file = Path(dst_file)
-    if dst_file.exists() and not overwrite:
-        raise ArchiveExistsError(f"{dst_file} already exists. Pass overwrite=True.")
-    # Create the destination parent (e.g. an output path /new/path/a.shad),
-    # matching header.write_header / v2.writer.write_v2_archive.
-    dst_file.parent.mkdir(parents=True, exist_ok=True)
-    members = _enumerate_members(src_dir)
-    # Per-call staging name. A fixed "<dst>.tmp" is shared by any two writers targeting the
-    # same output: both open it "wb", interleave, and whichever renames first publishes an
-    # inode the other is still writing into -- observed to publish one job's data under the
-    # other job's name (#280 item 5). pid + a FULL uuid4 (not a 32-bit prefix) makes that
-    # structurally impossible, and "xb" (O_EXCL) turns any residual collision into a raise
-    # instead of the silent truncation this is fixing. Explicit name rather than
-    # tempfile.mkstemp: mkstemp creates 0600 and os.replace would carry that mode onto the
-    # published archive, whereas "xb" creates with 0o666 & ~umask exactly like "wb".
-    tmp = dst_file.parent / f"{dst_file.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    footer_members = []
-    shard_region_end = None
-    import struct as _struct
-
-    # BaseException, not Exception: a KeyboardInterrupt mid-pack is exactly the case that
-    # strands an archive-sized file, and no caller cleans it up -- write_packed/
-    # write_packed_multi rmtree only their staging tmpdir, write_cell_archive only its
-    # TemporaryDirectory. `created` guards against unlinking a file this call does not own
-    # (an "xb" collision raises FileExistsError before we own anything). suppress(OSError)
-    # so a cleanup failure cannot replace the real error. (#280 item 3)
-    created = False
-    try:
-        with tmp.open("xb") as out:
-            created = True
-            out.write(fmt.HEAD_MAGIC)
-            out.write(_struct.pack("<H", fmt.CONTAINER_VERSION))
-            out.write(b"\x00" * (fmt.HEAD_BLOCK_SIZE - out.tell()))
-            for name, role, shard_idx, matrix, srcpath in members:
-                offset, length = _write_member(
-                    out, srcpath, delete_after=(_delete_sources and role in _IMMUTABLE_ROLES)
-                )
-                entry = {"name": name, "role": role, "offset": offset, "length": length}
-                if shard_idx is not None:
-                    entry["shard_idx"] = shard_idx
-                if matrix is not None:
-                    entry["matrix"] = matrix
-                footer_members.append(entry)
-                if role not in _IMMUTABLE_ROLES and shard_region_end is None:
-                    shard_region_end = offset
-            if shard_region_end is None:
-                shard_region_end = out.tell()
-            footer_offset = out.tell()
-            fbuf = fmt.serialize_footer(footer_members, shard_region_end=shard_region_end)
-            out.write(fbuf)
-            out.write(
-                fmt.pack_trailer(
-                    footer_offset=footer_offset,
-                    footer_length=len(fbuf),
-                    shard_region_end=shard_region_end,
-                    footer_crc32=fmt.footer_crc32(fbuf),
-                )
+    pw = _PackedFileWriter(dst_file, overwrite=overwrite)
+    members = _enumerate_members(Path(src_dir))
+    with pw:
+        for name, role, shard_idx, matrix, src in members:
+            pw.add_file(
+                name,
+                role,
+                src,
+                delete_after=_delete_sources and role in _IMMUTABLE_ROLES,
+                shard_idx=shard_idx,
+                matrix=matrix,
             )
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, dst_file)
-    except BaseException:
-        if created:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-        raise
+        pw.commit()
 
 
 def write_packed(source, dst_file, *, overwrite=False, unsafe_no_lock=False, **v2_kwargs):
@@ -249,19 +366,19 @@ def _adata_header_bytes(header_adata) -> bytes:
 
 def _parquet_obs_index(pa):
     """The index of ``pa``'s obs.parquet -- what a reader's obs returns -- read without its
-    columns, through a window over the archive rather than a copy of the whole member."""
-    import pandas as pd
-
+    columns, through a window over the archive rather than a copy of the whole member. Through
+    ``read_obs_parquet_index``, which reads the columns too for an index kept only as pandas
+    metadata on pyarrow before 26, where read alone it came back empty: every obs edit relabels
+    obs.parquet with this index (codex)."""
     with pa._member_window("obs.parquet") as w:
-        return pd.read_parquet(w, columns=[]).index
+        return _header.read_obs_parquet_index(w)
 
 
 def _parquet_obs_column(pa, name):
-    """One column of ``pa``'s obs.parquet, read alone through a window over the archive."""
-    import pandas as pd
-
+    """One column of ``pa``'s obs.parquet -- as a reader's obs returns it -- read alone through a
+    window over the archive."""
     with pa._member_window("obs.parquet") as w:
-        return pd.read_parquet(w, columns=[name])[name]
+        return _header.read_obs_parquet(w, columns=[name])[name]
 
 
 def _group_labels(col):
@@ -304,11 +421,12 @@ def _refuse_group_by_change(pa, group_by, header_obs, new_obs) -> None:
     so a dtype change that keeps every label moves no row and is accepted. They are compared with
     the column as the archive stores it, in EITHER copy: the header's obs, already read, or
     obs.parquet's -- what a reader's obs returns -- read only when the header's does not match.
-    The two can name the same groups differently: on pandas 2 an integer categorical with a
-    missing value stays categorical in the h5ad ('1') but reads back from parquet as float64
-    ('1.0'), so an unchanged column must pass from either -- obs.parquet's while it groups the rows
-    as the header's does. Not against groups.json's labels: an archive written before #294 can
-    name a missing label 'None' or '<NA>' there.
+    The two can name the same groups differently in an archive written before obs.parquet recorded
+    its categoricals (#345): an integer categorical with a missing value stays categorical in the
+    h5ad ('1') but reads back from that parquet as float64 ('1.0'), so an unchanged column must
+    pass from either -- obs.parquet's while it groups the rows as the header's does. Not against
+    groups.json's labels: an archive written before #294 can name a missing label 'None' or
+    '<NA>' there.
     """
     if group_by not in new_obs.columns:
         raise ValueError(
@@ -327,8 +445,8 @@ def _refuse_group_by_change(pa, group_by, header_obs, new_obs) -> None:
         parquet = _group_labels(_parquet_obs_column(pa, group_by))
         # A copy to match only if it groups the rows as the header does. A read-back can be lossy
         # enough to merge groups the header and groups.json keep apart -- integer categories
-        # 2**53 and 2**53 + 1 come back from parquet as one float64 -- and matching it would
-        # write that merge into both copies. (codex.)
+        # 2**53 and 2**53 + 1 come back as one float64 from an obs.parquet written before #345 --
+        # and matching it would write that merge into both copies. (codex.)
         if "header.h5ad" not in copies or _same_partition(copies["header.h5ad"], parquet):
             if (parquet == new).all():
                 return
@@ -415,39 +533,191 @@ def _finalize_tail(fh, kept_entries, metadata_blobs, shard_region_end):
     of (name, role, bytes). Returns nothing; fh is fsynced by the caller."""
     footer_members = list(kept_entries)
     for name, role, blob in metadata_blobs:
-        pos = fh.tell()
-        pad = fmt.align_up(pos) - pos
-        if pad:
-            fh.write(b"\x00" * pad)
-        offset = fh.tell()
+        offset = _pad_to_alignment(fh)
         fh.write(blob)
         footer_members.append({"name": name, "role": role, "offset": offset, "length": len(blob)})
-    footer_offset = fh.tell()
-    fbuf = fmt.serialize_footer(footer_members, shard_region_end=shard_region_end)
-    fh.write(fbuf)
-    fh.write(
-        fmt.pack_trailer(
-            footer_offset=footer_offset,
-            footer_length=len(fbuf),
-            shard_region_end=shard_region_end,
-            footer_crc32=fmt.footer_crc32(fbuf),
+    _write_footer_and_trailer(fh, footer_members, shard_region_end)
+
+
+def _same_labels(labels, names):
+    """``labels.equals(names)``, but exact.
+
+    pandas compares numbers through numpy, which takes an int64 label to float64 beside a float:
+    2**53 + 1 then equals the 2**53 it rounds to, so a frame with two rows swapped and its labels
+    cast to float passed as aligned (codex) -- and numpy scalars held in an object index compare
+    the same way, so casting to object is not enough. Two indexes of one non-object dtype compare
+    exactly as they are. Any other pair is compared label by label, numpy's numbers as Python
+    ones, which compare exactly, and a missing label still matches a missing one. A numpy
+    datetime / timedelta becomes pandas' Timestamp / Timedelta rather than what ``.item()`` makes
+    of a nanosecond one -- a plain integer, which matched integer ids (codex).
+
+    Two object indexes that hold only ``str`` -- pandas 2's string index, the common case --
+    are compared as they are too. ``scalar`` below changes numpy scalars alone and a ``str`` is
+    none, so the label-by-label path would give the same answer, at ~0.6 s per million labels
+    against ~0.03 s. ``inferred_type`` is "string" on an object index only when every label is a
+    ``str``: a number -- numpy's above all, which ``equals`` compares by rounding -- or a missing
+    label (None, NaN, ``pd.NA``, NaT) makes it "mixed", "mixed-integer" or the like, and keeps the
+    pair on that path. Object dtype only: on pandas' ``str`` and "string" dtypes
+    ``inferred_type`` is "string" with missing values too.
+    """
+    import numpy as np
+    import pandas as pd
+
+    if labels.dtype == names.dtype and labels.dtype != object:
+        return labels.equals(names)
+    if (
+        labels.dtype == object
+        and names.dtype == object
+        and labels.inferred_type == "string"
+        and names.inferred_type == "string"
+    ):
+        return labels.equals(names)
+
+    def scalar(x):
+        # timedelta64 first: numpy makes it a signedinteger, so the number test would take it.
+        if isinstance(x, np.timedelta64):
+            return pd.Timedelta(x)
+        if isinstance(x, np.datetime64):
+            return pd.Timestamp(x)
+        if isinstance(x, (np.number, np.bool_)):
+            return x.item()
+        return x
+
+    def as_python(index):
+        return pd.Index([scalar(x) for x in index], dtype=object)
+
+    return as_python(labels).equals(as_python(names))
+
+
+def _relabelled(frame, index):
+    """A shallow copy of ``frame`` -- its columns shared, not copied -- under ``index``, by
+    position: never a re-alignment by label.
+
+    Always a copy holding ``index`` itself, even when ``frame`` carries an identical index: never
+    the caller's Index object, which AnnData renames in place when an obsm DataFrame labelled
+    with it is assigned (``val.index.name = ...``). obs.parquet written from the caller's frame
+    then lost an index name the header lacks, such as ``_index``, which anndata reads back as no
+    name (codex).
+
+    ``index`` must be as long as ``frame``. pandas lets a frame with no column take an index of
+    any length, so an obs.parquet index read short -- see ``_parquet_obs_index`` -- would commit a
+    copy with fewer rows than the archive has cells (codex)."""
+    if len(index) != len(frame):
+        raise ValueError(
+            f"the archive stores {len(index)} obs labels in one copy for {len(frame)} rows; its "
+            "header.h5ad and obs.parquet disagree on the number of cells, so neither is rewritten."
         )
-    )
+    out = frame.copy(deep=False)
+    out.index = index
+    return out
 
 
-def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=False):
+def _labelled_like_the_archive(slot, values, *, stored, parquet_index, names):
+    """``values`` -- a new obsm / varm / obsp / varp dict -- with every DataFrame checked by its
+    labels and relabelled with ``names``, header.h5ad's names as this edit leaves them; any other
+    value passes as given.
+
+    AnnData checks an obsm / varm DataFrame's index against header.h5ad's names only, and an obsp
+    / varp DataFrame's labels not at all: it keeps the values and drops the labels, so a frame
+    labelled in another order -- the caller's input order, on a grouped archive -- was stored on
+    the wrong cells (all 240 of them in a probe). Here each label axis -- the index, and a
+    pairwise frame's columns -- must equal, in order, the names the archive held BEFORE the edit:
+    ``stored``, header.h5ad's, or on the obs axis obs.parquet's index, which is what
+    ``store.obs.index`` returns and differs from the header's when a writer was handed a
+    non-string index (#338). ``parquet_index`` is a callable, so that index is read at most once
+    per edit: by an obs edit, which needs it anyway, and otherwise only if a frame needs it. On
+    the obs axis ``names`` holds the same labels as ``stored``: an edit renames neither copy of
+    obs, each keeping its own index (#355). On the var axis they can differ, as a var edit's index
+    check is ``Index.equals``: a float NaN passes for a missing gene name, which AnnData then
+    stores as the string "nan" (pandas 2; codex). Relabelling with ``names``, the Index the edited
+    header holds, lets AnnData's own check pass. A plain array has no labels to check.
+    """
+    import pandas as pd
+
+    axes = ("index", "columns") if slot in ("obsp", "varp") else ("index",)
+    out = {}
+    for key, value in values.items():
+        if isinstance(value, pd.DataFrame):
+            for axis in axes:
+                labels = getattr(value, axis)
+                if not _same_labels(labels, stored):
+                    other = parquet_index() if parquet_index is not None else None
+                    if other is None or not _same_labels(labels, other):
+                        raise ValueError(
+                            f"{slot}[{key!r}]: the DataFrame's {axis} does not match the "
+                            f"archive's {'obs' if slot in ('obsm', 'obsp') else 'var'} names; rows "
+                            "must be in the archive's storage order (we don't reorder cells or "
+                            "genes)."
+                        )
+                if not (labels.dtype == names.dtype and labels.equals(names)):
+                    value = value.set_axis(names, axis=axis)
+        out[key] = value
+    return out
+
+
+def _update_metadata_packed(
+    file,
+    *,
+    op,
+    new_obs=None,
+    new_var=None,
+    new_uns=None,
+    new_obsm=None,
+    new_varm=None,
+    new_obsp=None,
+    new_varp=None,
+    unsafe_no_lock=False,
+    expected_token=_NO_CHECK,
+    _lock_held=False,
+):
+    # `op` is the public call's name -- update_obs / update_var / update_header -- for the lock
+    # body and the refusal below. It used to be inferred from new_var, which named every
+    # update_header call that left var alone "update_obs".
+    #
+    # `expected_token` is the edit token the caller read (#354; see update_obs_packed). Returns
+    # the token this edit wrote: a cell archive's new one, or None for the shard layout, whose
+    # edits keep no token.
     file = Path(file)
     lock_path = file.with_suffix(file.suffix + ".lock")
-    op = "update_var" if new_var is not None else "update_obs"
     # Acquire the lock BEFORE parsing: a concurrent writer fast-fails with
     # ArchiveLockedError (not a confusing torn-tail CRC error), and parse→rewrite
     # happen atomically under the lock so concurrent edits can't lose updates.
-    with lock.acquire_write_lock(lock_path, op=op, unsafe_no_lock=unsafe_no_lock):
+    #
+    # Unless the caller holds it already: an exclusive CellStore holds this archive's lock from
+    # open to close() (_lock_held, #354). Taking it again would fail against that store itself:
+    # flock is per open file description, and acquire_write_lock opens the lock file anew.
+    held = (
+        contextlib.nullcontext()
+        if _lock_held
+        else lock.acquire_write_lock(lock_path, op=op, unsafe_no_lock=unsafe_no_lock)
+    )
+    with held:
         # We hold the lock: finish any prior interrupted edit, then parse the
         # recovered state with open-time recovery disabled (it would re-enter
         # this same flock).
         _apply_recovery(file)
         pa = PackedArchive(file, _recover=False)
+        # The edit token (#354), compared before anything else is checked or written -- the
+        # .tailbak included -- so a refused edit leaves the archive as it was. Read here, under
+        # the lock every edit holds while it rewrites the tail, it is the token of the tail this
+        # edit would replace. A caller that read another one read the archive before another
+        # handle edited it, or before it was written again at this path, so what it writes back
+        # can be older than what is stored: `update_header(update_all=True)` writes back every
+        # field the store has loaded, and lost another handle's var column that way. A cell
+        # archive written before the token existed has none, and None compares like any token.
+        is_cell = pa.manifest.get("layout") == "cell"
+        if expected_token is not _NO_CHECK:
+            if not is_cell:
+                raise ValueError(
+                    f"{file}: expected_token applies to a layout='cell' archive; this one "
+                    f"(layout={pa.manifest.get('layout')!r}) keeps no edit token."
+                )
+            if pa.manifest.get(EDIT_TOKEN) != expected_token:
+                raise ArchiveChangedError(
+                    f"{file}: the archive changed since this store read it -- another handle "
+                    "edited it, or it was written again at this path. Reopen it and redo the "
+                    "edit; nothing was written."
+                )
         # Fail before the tail rewrite. The rewrite below keeps the members stored below
         # shard_region_end and re-emits a FIXED list of four metadata blobs BY NAME, so any other
         # member is dropped when the tail is truncated -- and the .tailbak that could restore it
@@ -466,12 +736,15 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
         # completing a previously-interrupted update is correct and happens under this same
         # exclusive flock. What is guaranteed is that the REQUESTED update does not rewrite the
         # tail. On a clean archive -- the case that matters -- the packed archive file itself is
-        # not modified, though the .lock sidecar is still written. (codex review of #254.)
+        # not modified; the .lock sidecar this acquired is unlinked on release, so it does not
+        # survive the call either. (codex review of #254, updated for ArcInstitute/cellstream#2.)
         sre = pa.shard_region_end
         unpreservable = _unpreservable_members(pa.members, sre)
         if unpreservable:
+            # update_obs / update_var keep their message word for word (#349).
+            caller = op if op == "update_header" else "update_obs/update_var"
             raise NotImplementedError(
-                f"{file}: update_obs/update_var does not preserve {unpreservable}. The tail "
+                f"{file}: {caller} does not preserve {unpreservable}. The tail "
                 "rewrite keeps only the members stored below shard_region_end and re-emits "
                 "header.h5ad, obs.parquet, manifest.json and groups.json by name, so any other "
                 "member would be deleted permanently (and one stored below the boundary under one "
@@ -480,6 +753,13 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
                 "update did not rewrite the tail."
             )
         header_adata = pa.header_adata()
+        # What the archive names its cells and genes before this edit, for the DataFrame checks
+        # below (_labelled_like_the_archive); obs.parquet's index is read at most once per edit,
+        # under this lock: by an obs edit, which keeps it, and otherwise only if a check needs it.
+        stored_obs_names, stored_var_names = header_adata.obs_names, header_adata.var_names
+        parquet_obs_index = functools.cache(
+            lambda: _parquet_obs_index(pa) if pa.has_member("obs.parquet") else None
+        )
         if new_obs is not None:
             if len(new_obs) != header_adata.n_obs:
                 raise ValueError(
@@ -494,19 +774,38 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
             # non-string index: anndata stringifies the header's names, while obs.parquet keeps
             # the index as given (the push writer stores a default integer index as int64), so
             # `store.obs` plus a column matched neither until it was compared with obs.parquet's
-            # (#338). Never a string cast of both: it makes the label "nan" equal to a missing
-            # label, which let a swap of those two rows through. (codex.)
-            if not new_obs.index.equals(header_adata.obs.index) and not (
-                pa.has_member("obs.parquet") and new_obs.index.equals(_parquet_obs_index(pa))
+            # (#338). _same_labels, never Index.equals: equals takes an int64 index beside a
+            # float64 one as float64, so a float index passed as aligned -- renaming every cell
+            # ('0' -> '0.0') -- and above 2**53, where float64 cannot hold every id, a swap of two
+            # rows whose ids round to one float was stored against the wrong X rows (#355). Never a
+            # string cast of both either: it makes the label "nan" equal to a missing label, which
+            # let a swap of those two rows through. (codex.)
+            header_index = header_adata.obs.index
+            parquet_index = parquet_obs_index()
+            if not _same_labels(new_obs.index, header_index) and not (
+                parquet_index is not None and _same_labels(new_obs.index, parquet_index)
             ):
                 raise ValueError(
                     "new_obs index does not match the archive's obs index; "
                     "obs row order must be preserved (we don't reorder cells)."
                 )
+            # Keep the archive's own names, in each copy: header.h5ad's obs is labelled with the
+            # header's names and obs.parquet with its own index, whichever of the two the new
+            # index matched. A float index that matched only because 0.0 == 0 would otherwise be
+            # written straight through -- renaming the cells and making obs.parquet's index
+            # float64 (#355) -- and labelling both copies with the matched one wrote that copy's
+            # names into the other: an obs carrying only the header's string names, such as
+            # cellstream.read_h5ad's, rewrote a push archive's int64 obs.parquet index as
+            # strings. As #353 does for the annotation frames. Each copy is shallow -- its columns
+            # shared, not copied -- and holds the stored index object itself.
+            header_obs = _relabelled(new_obs, header_index)
+            parquet_obs = (
+                header_obs if parquet_index is None else _relabelled(new_obs, parquet_index)
+            )
             # After the index check, so the stored and new rows line up.
             if pa.manifest.get("group_by") is not None:
                 _refuse_group_by_change(pa, pa.manifest["group_by"], header_adata.obs, new_obs)
-            header_adata.obs = new_obs
+            header_adata.obs = header_obs
         if new_var is not None:
             if len(new_var) != header_adata.n_vars:
                 raise ValueError(
@@ -519,15 +818,44 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
                 )
             header_adata.var = new_var
 
+        # uns/obsm/varm/obsp/varp live only in header.h5ad, which this tail rewrite regenerates
+        # from header_adata -- so replacing them touches neither X nor obs.parquet. Assigned
+        # through AnnData, whose own alignment check rejects an obsm/obsp with the wrong n_obs
+        # (or varm/varp with the wrong n_vars); no separate shape guard here (#349). A DataFrame's
+        # labels are checked first, which AnnData does only in part (_labelled_like_the_archive).
+        def labelled(slot, values):
+            if slot in ("obsm", "obsp"):
+                stored, parquet_index, names = (
+                    stored_obs_names,
+                    parquet_obs_index,
+                    header_adata.obs_names,
+                )
+            else:
+                stored, parquet_index, names = stored_var_names, None, header_adata.var_names
+            return _labelled_like_the_archive(
+                slot, values, stored=stored, parquet_index=parquet_index, names=names
+            )
+
+        if new_uns is not None:
+            header_adata.uns = dict(new_uns)
+        if new_obsm is not None:
+            header_adata.obsm = labelled("obsm", new_obsm)
+        if new_varm is not None:
+            header_adata.varm = labelled("varm", new_varm)
+        if new_obsp is not None:
+            header_adata.obsp = labelled("obsp", new_obsp)
+        if new_varp is not None:
+            header_adata.varp = labelled("varp", new_varp)
+
         # Every member below sre keeps its footer entry: the truncation never touches its bytes.
         # That is v2 shards, and a cell archive's x_payload / x_offsets / x_indptr -- which the
         # role == "shard" filter this replaces left out, so the guard refused every cell archive
         # (#338). Footer order is kept.
         kept_entries = [m for m in pa.members if _below_region_end(m, sre)]
         if new_obs is not None:
-            # From the frame as given, like the writers do -- not from the header's copy, whose
-            # index anndata may have stringified.
-            obs_blob = _obs_parquet_bytes(new_obs)
+            # From the frame as given, like the writers do, under obs.parquet's own index -- not
+            # from the header's copy, whose index anndata may have stringified.
+            obs_blob = _obs_parquet_bytes(parquet_obs)
         elif pa.has_member("obs.parquet"):
             # An update_var leaves obs alone, so obs.parquet is carried over byte-for-byte.
             # Rebuilding it from header_adata.obs -- the HEADER's copy -- changed its dtypes:
@@ -536,10 +864,23 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
             obs_blob = pa.member_bytes("obs.parquet")
         else:
             obs_blob = _obs_parquet_bytes(header_adata.obs)
+        if is_cell:
+            # Every edit of a cell archive replaces the token, so a handle that read the archive
+            # before this edit has its own edits refused (#354). The rest of manifest.json is
+            # re-emitted as parsed, in the writers' serialization (encode_manifest), which gives
+            # back the bytes a cellstream writer stored with only the token's value changed; an
+            # archive written before the token existed gets it appended as the last key.
+            manifest = json.loads(pa.member_bytes("manifest.json").decode("utf-8"))
+            new_token = manifest[EDIT_TOKEN] = new_edit_token()
+            manifest_blob = encode_manifest(manifest)
+        else:
+            # The shard layout keeps no token: its manifest is carried over byte-for-byte.
+            new_token = None
+            manifest_blob = pa.member_bytes("manifest.json")
         metadata_blobs = [
             ("header.h5ad", "header", _adata_header_bytes(header_adata)),
             ("obs.parquet", "obs", obs_blob),
-            ("manifest.json", "manifest", pa.member_bytes("manifest.json")),
+            ("manifest.json", "manifest", manifest_blob),
         ]
         if pa.has_member("groups.json"):
             metadata_blobs.append(("groups.json", "groups", pa.member_bytes("groups.json")))
@@ -570,11 +911,95 @@ def _update_metadata_packed(file, *, new_obs=None, new_var=None, unsafe_no_lock=
             fh.flush()
             os.fsync(fh.fileno())
         tailbak.unlink(missing_ok=True)
+    return new_token
 
 
-def update_obs_packed(file, new_obs, *, unsafe_no_lock=False):
-    _update_metadata_packed(file, new_obs=new_obs, unsafe_no_lock=unsafe_no_lock)
+def update_obs_packed(
+    file, new_obs, *, unsafe_no_lock=False, expected_token=_NO_CHECK, _lock_held=False
+):
+    """Replace a packed archive's ``obs`` in place, keeping its rows in order: only the metadata
+    tail is rewritten (docs/format.md section 2.4).
+
+    Every edit of a cell archive replaces ``manifest.json``'s edit token, and returns the new one;
+    a shard-layout archive keeps no token, and its edit returns None (#354).
+
+    ``expected_token`` is the edit token the caller read -- ``manifest.json``'s ``edit_token``,
+    ``None`` for an archive that has none. Given it, the edit compares it with the archive's, under
+    the write lock and before writing anything, and raises
+    :class:`~cellstream.errors.ArchiveChangedError` if they differ: the archive was edited, or
+    written again, since the caller read it. Without it nothing is compared, as before #354, so an
+    edit made from a copy of a field read before another handle edited it silently undoes that
+    edit. :class:`~cellstream.CellStore`'s edits pass the token the store holds. A shard-layout
+    archive refuses ``expected_token`` with ``ValueError``.
+    """
+    return _update_metadata_packed(
+        file,
+        op="update_obs",
+        new_obs=new_obs,
+        unsafe_no_lock=unsafe_no_lock,
+        expected_token=expected_token,
+        _lock_held=_lock_held,
+    )
 
 
-def update_var_packed(file, new_var, *, unsafe_no_lock=False):
-    _update_metadata_packed(file, new_var=new_var, unsafe_no_lock=unsafe_no_lock)
+def update_header_packed(
+    file,
+    *,
+    obs=None,
+    var=None,
+    uns=None,
+    obsm=None,
+    varm=None,
+    obsp=None,
+    varp=None,
+    unsafe_no_lock=False,
+    expected_token=_NO_CHECK,
+    _lock_held=False,
+):
+    """Replace any subset of header.h5ad fields in place; ``None`` leaves a field as stored.
+
+    Generalizes :func:`update_obs_packed` / :func:`update_var_packed` -- the same tail-only
+    rewrite and the same obs / var contract (#349). ``uns`` / ``obsm`` / ``varm`` / ``obsp`` /
+    ``varp`` live only in header.h5ad, and an edit that leaves ``obs`` alone carries obs.parquet
+    over byte-for-byte. A given field replaces that slot whole: ``obsm={"X_umap": u}`` drops every
+    other ``obsm`` key, so add one with ``obsm={**old_obsm, "X_umap": u}``.
+
+    ``obsm`` / ``obsp`` rows must be in the archive's storage order (docs/format.md section 1) --
+    on a grouped archive that is group order, not the order of the AnnData it was written from.
+    A wrong row count is refused, and so is a DataFrame whose labels -- its index, and an obsp /
+    varp frame's columns -- are not the stored names in that order. A plain array carries no
+    labels, so one in another order is stored on the wrong cells, silently.
+
+    The edit token, ``expected_token`` and the return value are as for :func:`update_obs_packed`:
+    without ``expected_token`` nothing is compared.
+    """
+    return _update_metadata_packed(
+        file,
+        op="update_header",
+        new_obs=obs,
+        new_var=var,
+        new_uns=uns,
+        new_obsm=obsm,
+        new_varm=varm,
+        new_obsp=obsp,
+        new_varp=varp,
+        unsafe_no_lock=unsafe_no_lock,
+        expected_token=expected_token,
+        _lock_held=_lock_held,
+    )
+
+
+def update_var_packed(
+    file, new_var, *, unsafe_no_lock=False, expected_token=_NO_CHECK, _lock_held=False
+):
+    """Replace a packed archive's ``var`` in place, keeping its features in order. The edit token,
+    ``expected_token`` and the return value are as for :func:`update_obs_packed`: without
+    ``expected_token`` nothing is compared."""
+    return _update_metadata_packed(
+        file,
+        op="update_var",
+        new_var=new_var,
+        unsafe_no_lock=unsafe_no_lock,
+        expected_token=expected_token,
+        _lock_held=_lock_held,
+    )

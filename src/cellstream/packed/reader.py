@@ -610,10 +610,10 @@ class PackedArchive:
         """Return the obs DataFrame, preferring obs.parquet (matches _v1)."""
         import io
 
-        import pandas as pd
+        from cellstream.header import read_obs_parquet
 
         if self.has_member("obs.parquet"):
-            return pd.read_parquet(io.BytesIO(self.member_bytes("obs.parquet")))
+            return read_obs_parquet(io.BytesIO(self.member_bytes("obs.parquet")))
         return self.header_adata().obs
 
     def var(self):

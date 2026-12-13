@@ -313,3 +313,21 @@ def test_update_obs_refuses_archive_with_unpreservable_members(tmp_path):
     again = ShardedArchive(f)
     assert {m.get("role") for m in PackedArchive(f).members} == roles
     assert again.to_anndata().n_obs == a.n_obs
+
+
+def test_update_header_refuses_archive_with_unpreservable_members(tmp_path):
+    """#254's refusal covers update_header too (#349) -- uns lives only in header.h5ad, but the
+    rewrite still truncates the whole tail -- and names it, while update_obs / update_var keep
+    their message word for word."""
+    from cellstream.packed.writer import update_header_packed, update_var_packed
+
+    f = tmp_path / "m.shad"
+    write_sharded(_adata(), f, format="v2", n_shards=3)
+    before = f.read_bytes()
+
+    with pytest.raises(NotImplementedError, match="update_header does not preserve"):
+        update_header_packed(f, uns={"note": "x"})
+    with pytest.raises(NotImplementedError, match="update_obs/update_var does not preserve"):
+        update_var_packed(f, ShardedArchive(f).var)
+
+    assert f.read_bytes() == before

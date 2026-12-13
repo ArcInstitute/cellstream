@@ -18,7 +18,7 @@ import cellstream
 import cellstream.v2
 from cellstream.cell import _rust_dispatch as crd
 
-_ALL = ("decode_cells", "encode_cells", "encode_cells_block", "reorder_frames")
+_ALL = ("decode_cells", "encode_cells", "encode_cells_block", "reorder_frames", "copy_frames")
 
 
 def _stub_ext(*missing):
@@ -47,11 +47,11 @@ def _install(monkeypatch, stub):
 
 
 def _install_partial(monkeypatch):
-    """An extension that predates #219: the two original entry points only."""
+    """An extension missing the two #219 entry points, encode_cells_block and reorder_frames."""
     return _install(monkeypatch, _stub_ext("encode_cells_block", "reorder_frames"))
 
 
-def test_entry_point_set_is_the_four_the_module_calls():
+def test_entry_point_set_is_every_entry_point_the_module_calls():
     assert crd._CELL_ENTRY_POINTS == _ALL
 
 
@@ -59,8 +59,8 @@ def test_entry_point_set_is_the_four_the_module_calls():
 def test_dropping_any_single_entry_point_closes_the_gate(monkeypatch, missing):
     """One symbol at a time.
 
-    Dropping BOTH new names together (as the #219-era stub does) cannot tell a gate
-    that requires all four from one that requires only three: a gate that added
+    Dropping BOTH #219 names together (as the #219-era stub does) cannot tell a gate
+    that requires all of them from one that misses one: a gate that added
     encode_cells_block but forgot reorder_frames would pass that stub. Each name has
     to be able to close the gate on its own. (codex, checkpoint 2.)
     """
@@ -77,7 +77,7 @@ def test_a_complete_stub_leaves_the_gate_open(monkeypatch):
     """The control for the parametrisation above.
 
     Without it, a gate hard-wired to False -- or one requiring a name that does not
-    exist -- would satisfy all four cases and look correct.
+    exist -- would satisfy every case and look correct.
     """
     reloaded = _install(monkeypatch, _stub_ext())
     try:
@@ -135,7 +135,7 @@ def test_rust_status_reason_names_the_missing_entry_points(monkeypatch):
 @pytest.mark.parametrize("missing", ("encode_cells_block", "reorder_frames"))
 def test_rust_status_reason_names_exactly_the_one_that_is_missing(monkeypatch, missing):
     """The reason string is derived from the live gate, not a hard-coded list -- so a
-    single missing name must be named alone, not alongside the other three."""
+    single missing name must be named alone, not alongside the others."""
     monkeypatch.delenv("CELLSTREAM_DISABLE_RUST", raising=False)
     _install(monkeypatch, _stub_ext(missing))
     try:

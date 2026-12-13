@@ -1,7 +1,7 @@
 """On-disk format constants, dtype selection, and manifest fields for layout=cell.
 
 The cell layout stores per-cell pfordelta frames in a single SHPK packed file
-(``.shad``) reusing cellstream's ``packed/`` container: three immutable members
+(``.csad``) reusing cellstream's ``packed/`` container: three immutable members
 (``x_payload`` mmap'd, ``x_offsets`` and ``x_indptr`` int64[n_obs+1]) plus the
 standard metadata tail (obs.parquet + header.h5ad + manifest.json + groups.json).
 ``schema_version`` is a monotonic compatibility gate; pfordelta cell archives are

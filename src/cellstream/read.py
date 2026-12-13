@@ -1948,15 +1948,21 @@ def _cupy_csr_to_torch(cupy_csr, *, total_nnz):
     return torch.sparse_csr_tensor(t_indptr, t_idx, t_data, size=cupy_csr.shape)
 
 
-def open(path):  # noqa: A001
+def open(path, *, exclusive=False):  # noqa: A001
     """Open a layout='cell' archive as a lazy CellStore (footer + offsets/indptr + mmap).
 
     Distinct from read_h5ad (which materializes). Raises a clear error if ``path`` is
     not a layout='cell' archive.
+
+    ``exclusive=True`` takes the archive's write lock before reading anything, and the store holds
+    it until its ``close()`` (or the end of a ``with`` block): every other writer then fails at once
+    with ``ArchiveLockedError``, and so does this call if another writer holds the lock. Readers
+    are not blocked. Without it, the store's edits still refuse to overwrite an edit made through
+    another handle since this store read the archive (``ArchiveChangedError``, #354).
     """
     from cellstream.cell.reader import open_cell
 
-    return open_cell(path)
+    return open_cell(path, exclusive=exclusive)
 
 
 # Top-level functional API preserved from v0.1.

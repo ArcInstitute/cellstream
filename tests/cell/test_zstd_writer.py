@@ -382,22 +382,14 @@ def test_explicit_pfordelta_on_fractional_still_raises(tmp_path):
         write_cell_archive(a, tmp_path / "x.shad", codec="pfordelta", overwrite=True)
 
 
-def test_clear_cell_staging_sweeps_rust_part_files(tmp_path):
-    """_clear_cell_staging must ALSO glob `x_payload.part*`.
-
-    The Rust encoder writes one staging file per worker (`{payload}.part{N}`, pfor.rs) and
-    removes them only on its SUCCESS path -- a rejected value returns Err before that cleanup,
-    so they survive the failed attempt. The worker count is not knowable at the call site, so
-    they cannot be enumerated by name; they must be globbed. The sweep must also be surgical:
-    a non-staging member sharing the dir survives.
-    """
+def test_clear_cell_staging_removes_payload_and_reorder_staging_only(tmp_path):
+    """_clear_cell_staging removes the payload, the streaming reorder staging, the offsets and
+    the indptr, and nothing else: a non-staging member sharing the dir survives."""
     from cellstream.cell import format as fmt
     from cellstream.cell.writer import _clear_cell_staging
 
-    for name in (fmt.PAYLOAD, fmt.OFFSETS, fmt.INDPTR):
+    for name in (fmt.PAYLOAD, "x_payload_staging", fmt.OFFSETS, fmt.INDPTR):
         (tmp_path / name).write_bytes(b"stale")
-    for w in range(5):
-        (tmp_path / f"{fmt.PAYLOAD}.part{w}").write_bytes(b"leaked")
     (tmp_path / fmt.MANIFEST).write_bytes(b"{}")  # not staging -> must survive
 
     _clear_cell_staging(tmp_path)
@@ -407,10 +399,10 @@ def test_clear_cell_staging_sweeps_rust_part_files(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == [fmt.MANIFEST]
 
 
-def test_fallback_sweeps_staging_before_retry(tmp_path, monkeypatch):
-    """The retry must start from a CLEAN staging dir -- including the Rust encoder's
-    `x_payload.part*` worker files (see test_clear_cell_staging_sweeps_rust_part_files). At
-    6.5B nnz a leaked set is GBs of dead staging held for the whole re-encode.
+def test_fallback_retry_starts_from_clean_staging(tmp_path, monkeypatch):
+    """The retry must start from a CLEAN staging dir: no payload, offsets or indptr of the
+    rejected attempt. At 6.5B nnz a leaked payload is GBs of dead staging held for the whole
+    re-encode.
 
     Spies BOTH sides of the clear: what the staging dir held when the sweep was entered, and
     what the retry attempt actually saw.
@@ -435,7 +427,6 @@ def test_fallback_sweeps_staging_before_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(W, "_clear_cell_staging", spy_clear)
     monkeypatch.setattr(W, "_encode_cell_payload", spy_encode)
 
-    # Enough cells that the Rust encoder splits across several workers -> several .part files.
     rng = np.random.default_rng(11)
     dense = rng.random((256, 40), dtype=np.float32)
     dense[dense < 0.6] = 0.0
@@ -448,14 +439,12 @@ def test_fallback_sweeps_staging_before_retry(tmp_path, monkeypatch):
         W.write_cell_archive(a, tmp_path / "a.shad", overwrite=True)
 
     assert len(attempt_saw) == 2, "expected the optimistic attempt + exactly one retry"
-    assert len(seen_before_clear) == 1
 
     retry_saw = attempt_saw[1]
     assert not [n for n in retry_saw if n.startswith(W.fmt.PAYLOAD)], retry_saw
     assert "x_offsets" not in retry_saw and "x_indptr" not in retry_saw
 
-    # On the Rust engine, prove the sweep is not vacuous: the rejected attempt really did
-    # leave per-worker .part files behind for it to remove. (Under CELLSTREAM_DISABLE_RUST=1 the
-    # Python arm raises before opening any file, so there is nothing to leak.)
+    # On the Rust engine the rejected attempt leaves an empty payload, so the clear is not vacuous.
+    # (The Python arm raises before opening any file.)
     if use_rust_for_cell_encode("pfordelta", X.data.dtype, X.indices.dtype, "uint32"):
-        assert any(".part" in n for n in seen_before_clear[0]), seen_before_clear[0]
+        assert W.fmt.PAYLOAD in seen_before_clear[0], seen_before_clear[0]

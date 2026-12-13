@@ -178,15 +178,22 @@ UTF-8 JSON:
   region. It is 4 KB-aligned because member offsets are.
 
 The split exists so metadata can be edited without rewriting the data. The reference
-implementation's `update_obs_packed` / `update_var_packed` (`cellstream.packed.writer`) truncate
-the file at `shard_region_end` and re-append the metadata region, footer and trailer:
+implementation's `update_obs_packed` / `update_var_packed` / `update_header_packed`
+(`cellstream.packed.writer`) truncate the file at `shard_region_end` and re-append the metadata
+region, footer and trailer. `update_header_packed` replaces any of `header.h5ad`'s `obs`, `var`,
+`uns`, `obsm`, `varm`, `obsp` and `varp`, each one whole; the other two edit one field each.
 
 * Every member stored wholly below `shard_region_end` — for a cell archive `x_payload`,
   `x_offsets` and `x_indptr` — keeps its bytes and its footer entry exactly; no byte below the
   boundary changes.
-* `header.h5ad` is rewritten, and so is `obs.parquet` when `obs` changes; an edit of `var` alone
-  carries `obs.parquet` over byte-for-byte. `manifest.json` and `groups.json` are always carried
-  over byte-for-byte.
+* `header.h5ad` is rewritten, and so is `obs.parquet` when `obs` changes; an edit that leaves
+  `obs` alone carries `obs.parquet` over byte-for-byte. `groups.json` is always carried over
+  byte-for-byte, and `manifest.json` with one change: the edit replaces its `edit_token` with a
+  new random value (§6.7), and adds the key to a manifest that lacks it. The reference
+  implementation serializes the rest as its writers do (`json.dumps(manifest, indent=2)`), so a
+  manifest it wrote keeps every other byte.
+* An edit given the token its caller read (§6.7) compares it with the archive's, under the write
+  lock and before writing anything, the `.tailbak` included, and refuses the edit if they differ.
 * If the archive holds any other member — one not wholly below the boundary, under a name other
   than those four — the edit refuses before truncating anything, since the rewrite would delete
   it. It also refuses a member below the boundary that carries one of those four names, which the
@@ -196,13 +203,20 @@ the file at `shard_region_end` and re-append the metadata region, footer and tra
   truncating anything: `groups.json` is carried over as written, so it would no longer describe
   `obs`. A row's label is read as §8 names it, except that a missing value stays distinct from
   the literal `"nan"`, and the new column passes if it matches the stored one in either
-  `header.h5ad` or `obs.parquet`, which can name the same group differently — `obs.parquet`'s
-  only while it groups the rows exactly as `header.h5ad`'s does, since a lossy read-back can merge
-  two groups. A dtype change that keeps every label is accepted; relabelling or regrouping needs
-  a re-write.
+  `header.h5ad` or `obs.parquet`, which can name the same group differently when `obs.parquet`
+  predates §7's categoricals record — `obs.parquet`'s only while it groups the rows exactly as
+  `header.h5ad`'s does, since a lossy read-back can merge two groups. A dtype change that keeps
+  every label is accepted; relabelling or regrouping needs a re-write.
+* A new `obsm` / `obsp` value is taken to be in storage order (§1). The edit checks its shape,
+  and a DataFrame's labels — its index, and an `obsp` / `varp` frame's columns — against the
+  stored names in that order, but cannot check the order of a plain array: one in the caller's
+  input order is stored, misaligned with `obs`, without an error.
 
-`CellStore.update_obs` / `update_var` call those two functions and then re-read that store's
-footer; any other handle opened before an edit must be reopened.
+`CellStore.update_obs` / `update_var` / `update_header` call those functions with the token the
+store holds, and then re-read that store's footer. An edit through a store that read the archive
+before another handle edited it, or before it was written again, is therefore refused rather than
+let overwrite that edit with what the store read. A handle opened before an edit also still reads
+through its old footer, so it must be reopened to see the edit.
 
 Consequences a reader should know about:
 
@@ -213,9 +227,31 @@ Consequences a reader should know about:
   runs on every open, so a reader must handle the sidecar correctly if one is present. On open,
   if a `.tailbak` exists and the current trailer does *not* validate, the tail is rolled back
   from the backup; if the trailer *does* validate, the edit completed and the backup is stale.
-  Recovery takes the archive's write lock (`<file>.lock`, an `flock`), so a reader cannot roll
-  back a live writer's in-progress edit. A `.tailbak` whose recorded `shard_region_end` is out
-  of range or not 4 KB-aligned MUST be refused rather than used to truncate the file.
+  Recovery takes the archive's write lock (next item), so a reader cannot roll back a live
+  writer's in-progress edit. A `.tailbak` whose recorded `shard_region_end` is out of range or
+  not 4 KB-aligned MUST be refused rather than used to truncate the file.
+* The **write lock** is an exclusive `flock` on the sidecar `<file>.lock`. Every write, edit and
+  recovery takes it without waiting: a held lock fails the operation at once. The reference
+  implementation's `cellstream.open(path, exclusive=True)` holds it from open to close, and makes
+  that store's own edits under it. The holder deletes the
+  sidecar when it releases the lock — while still holding the `flock`, and only if the path still
+  names the file it locked — then, if the deletion succeeded, overwrites the deleted file with the 9
+  bytes `released\n` and flushes it, and only then unlocks; a finished write leaves no `.lock`
+  behind. If the marker cannot be written in full and flushed, the holder does not unlock that file
+  at all: it keeps it locked until it exits. A process that opened the sidecar just before that
+  deletion can still `flock` the deleted file, which excludes no one, so an implementation that
+  takes the lock MUST check, once its `flock` succeeds, that the file is still the lock: `fstat` of
+  its descriptor reports a link count above zero, the file's content read through the descriptor
+  does not begin with `released\n`, and `stat` of the path reports the same device and inode.
+  `ESTALE` from the `flock` or from the descriptor means the file was deleted. Otherwise it closes
+  the file and retries with a fresh open, pausing between attempts, because on a network filesystem
+  a path lookup can keep returning the deleted file for a while after another host deleted it (about
+  1 s on WekaFS). The content check is what shows the release on NFS, where a client that deletes a
+  file it has open renames it (`.nfsXXXX`), so its link count stays at 1. The reference
+  implementation pauses 1 ms, doubling to at most 100 ms, and gives up after 5 s. cellstream 0.11.0
+  and earlier neither delete the sidecar nor make this check, so they do not exclude writers that
+  do: an old writer that opened the sidecar just before a new one deleted it locks the deleted file
+  and proceeds beside the next new writer. All writers of one archive must follow the same protocol.
 * An interrupted *initial* write never publishes a partial archive: the writer assembles into
   `<name>.<pid>.<uuid4>.tmp` opened `O_EXCL`, `fsync`s, then `os.replace`s into place.
 
@@ -434,7 +470,8 @@ One JSON object. Example (pfordelta, ungrouped):
  "payload_sha256": null,
  "indices_canonical": true,
  "writer_fingerprint": {"cellstream_version": "0.8.1", "writer_kind": "cell"},
- "created_at": "2026-08-19T08:37:53Z"
+ "created_at": "2026-08-19T08:37:53Z",
+ "edit_token": "6f1c0a3e9b2d4c57a8e4f0b1d2c3e4f5"
 }
 ```
 
@@ -514,6 +551,28 @@ to the `*_on_disk` value when absent) is conforming.
 
 Both are informative. A reader MUST NOT gate behaviour on them.
 
+### 6.7 Edit token
+
+| field | meaning |
+|---|---|
+| `edit_token` | Optional string. Every write stores a fresh random value — the reference implementation's is `uuid4().hex`, 32 lowercase hex characters — and every metadata edit replaces it (§2.4). Absent on archives written before it was introduced. |
+
+A reader MUST NOT gate reading on it: its value says nothing about the archive's bytes. An editor
+compares it. An edit made from an earlier read of the archive — a `CellStore` holds the token it
+read when it opened, and then the one its own last edit wrote — compares that token with the
+archive's, under the write lock and before writing anything (§2.4), and is refused if they
+differ: the archive was edited, or written again at the same path, since it was read, so what the
+edit writes back could be older than what is stored. An absent token compares like a value, so a
+store that read an archive without one can edit it, and that edit stores the archive's first
+token. The token is kept in the file rather than taken from the file's modification time or size,
+which a network filesystem can report stale.
+
+The comparison reads the token through the archive's path, as the rest of the edit reads and
+rewrites the archive through it. On a network filesystem whose path lookups can keep returning a
+file for a while after another host replaced it — about 1 s on WekaFS — an edit made in that time
+after another host wrote the archive again can read the replaced archive, pass the comparison,
+and then rewrite the new one. The reference implementation does not yet close this window.
+
 Unknown top-level manifest keys MUST be ignored.
 
 ---
@@ -537,11 +596,41 @@ the index. It exists so `obs` can be read by tool-agnostic readers (polars, duck
 without an HDF5 dependency, and it is what the reference reader actually uses: `CellStore.obs`
 reads the parquet member, never the h5ad's `obs`.
 
-**Neither member overrides the other.** Both are written from the same DataFrame in the same
-pass, so a disagreement is not a precedence question — it means the archive is invalid, and a
-reader that silently preferred one would return different metadata from the reference API for the
-same file. If a reader validates only one, `obs.parquet` is the one the reference implementation
-reads.
+Parquet keeps a pandas categorical whose categories are strings or bytes, with its categories,
+unused ones included, in their order. For integer, float or boolean categories it stores the
+column's values — null where a value is missing — and drops the categories, so `pd.read_parquet`
+alone returns plain values: `float64` for integers once a value is missing, which merges integers
+that collide as `float64` (`2**53` and `2**53 + 1`). Each such
+column is therefore recorded in the parquet footer's key-value metadata, under the key
+`cellstream.categoricals`: a JSON object mapping the column's name to
+`{"categories": [...], "ordered": <bool>}`, the categories as JSON numbers or booleans in their
+declared order, unused ones included, an infinite float category spelled as the string
+`"Infinity"` or `"-Infinity"`. A file with no such column carries no key. The record is kept
+under 16 MiB — readers refuse a footer string past 100 MB, which would leave the file unreadable —
+so a column that would take it past is not recorded, and reads back as plain values. The
+reference reader rebuilds each recorded column from its stored values and that record, the
+categories taking the type the values are stored as, and rejects a record that is malformed,
+that names a column the file lacks or one not stored as integer, float or boolean values, that
+lists a category the stored type cannot hold exactly, or that does not list a value the column
+holds. A reader that ignores the key gets the column as the plain values stored, which pandas turns
+into `float64` once an integer is missing, as above. An `obs.parquet` written
+before the record existed carries none, and reads as `pd.read_parquet` returns it. Datetime and
+timedelta categories are dropped too, and not recorded, but no cellstream archive holds such a
+column: `anndata` cannot write one to `header.h5ad`, so a write or an edit given one fails.
+
+**Neither member overrides the other.** A write stores the same DataFrame in both, in storage
+order, and an edit that changes `obs` rewrites both (§2.4), so they hold the same cells in the
+same order, with the same columns. Their values need not compare equal, though, because each
+format stores some types its own way. `header.h5ad` names cells with strings, as `anndata` does,
+while `obs.parquet` stores the index as parquet does: a push-written archive whose `obs` had
+pandas' default integer index reads back int64 `0, 1, …` from `obs.parquet` and `"0", "1", …`
+from `header.h5ad`. In `header.h5ad`, `anndata` also stores a plain string column with fewer
+distinct strings than rows as a categorical, which `obs.parquet` keeps as strings. And
+`obs.parquet` reads back as plain values an integer, float or boolean categorical that the record
+above does not cover: every one in a file written before the record existed, one its size limit
+left out, and a categorical index of those types, which the record never covers. A reader that
+took `obs` from `header.h5ad` could return different metadata from the reference API for the same
+file; if a reader validates only one, `obs.parquet` is the one the reference implementation reads.
 
 Two fields the cell layout does **not** store, both dropped with a warning at write time:
 `layers`, and `.raw`.
@@ -592,6 +681,12 @@ every flavour of missing (`None`, `NaN`, `<NA>`) maps to that one sentinel, so o
 "missing" is one group. A group column holding *both* missing values and a literal `"nan"`
 label is rejected at write time, because normalizing would fuse two distinct populations under
 one name.
+
+**A categorical column is labelled by its categories**, each stringified on its own: an integer
+category `1` is `"1"` whether or not the column also holds missing values, and two distinct
+integers are two labels however large. (Writers before this rule, run on pandas 3, labelled an
+integer categorical that held a missing value through `float64` — `"1.0"`, with `2**53 + 1`
+merged into `2**53` — and their archives keep those labels.)
 
 ---
 
@@ -708,6 +803,13 @@ and the decode-level bound).
 * Additive metadata — a new manifest key, a new footer member entry key — does not bump the
   version. Readers MUST ignore keys they do not know, which is what makes that safe.
 * The container (`SHPK` version 1) is shared by both layouts and has not changed.
+* The write lock's protocol changed after 0.11.0, when the holder began deleting `<file>.lock` on
+  release (§2.4). Writers of one archive from before and after that change do not exclude each
+  other.
+* The edit token (§6.7) was introduced after 0.11.0 as well. Versions without it — 0.11.0 and
+  every earlier release — carry `manifest.json` over byte-for-byte when they edit an archive, so
+  their edits keep the token, and a newer store that read the archive before such an edit does
+  not see it. As with the lock, upgrade every writer of an archive together.
 * `layout="cell"` is currently marked **experimental** by the writer, which warns that the
   on-disk layout may change in a future release. This document specifies what versions 5 and 6
   are; it is not yet a stability promise that no version 7 will exist.
@@ -719,8 +821,9 @@ and the decode-level bound).
   the same input with the Rust core and with `CELLSTREAM_DISABLE_RUST=1` produces
   `x_payload`, `x_offsets` and `x_indptr` with identical SHA-256s, on all three of
   pfordelta / zstd / grouped. **The whole file is not identical**, because
-  `manifest.json` carries a wall-clock `created_at`. So a whole-file digest is the wrong
-  reproducibility oracle for an archive — compare the data members, or `payload_sha256`.
+  `manifest.json` carries a wall-clock `created_at` and a random `edit_token`. So a whole-file
+  digest is the wrong reproducibility oracle for an archive — compare the data members, or
+  `payload_sha256`.
 
 ---
 

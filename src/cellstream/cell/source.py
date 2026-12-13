@@ -325,7 +325,7 @@ class DenseH5adSource:
 
 
 class CellArchiveSource:
-    """An existing layout=cell .shad -- the re-encode / codec-migration path, the one #219's OOM
+    """An existing layout=cell ``.csad`` -- the re-encode / codec-migration path, the one #219's OOM
     was measured on. Contiguous row ranges gather sequentially from the mmap'd payload."""
 
     is_in_memory = False
@@ -419,7 +419,7 @@ def open_cell_source(src):
     AnnData          -> InMemoryAnnDataSource (is_in_memory=True; the unchanged single-shot path)
     .h5ad path       -> BackedH5adSource (CSR X) / DenseH5adSource (dense Dataset X, #225) /
                         InMemoryAnnDataSource (CSC / unknown encoding -- fail-safe fallback)
-    cell .shad path  -> CellArchiveSource (owns the CellStore it opens -> close() closes it)
+    cell .csad path  -> CellArchiveSource (owns the CellStore it opens -> close() closes it)
     CellStore        -> CellArchiveSource (does NOT own the caller's store -> close() leaves it
                         open; the caller opened it and the caller closes it)
     """

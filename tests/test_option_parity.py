@@ -125,7 +125,7 @@ def test_direct_cell_writers_also_reject_an_invalid_sort_order(tmp_path):
 
 def test_concat_cell_archives_also_rejects_an_invalid_sort_order(tmp_path):
     """The third direct writer. concat reaches _resolve_storage_order through the same
-    _reorder_and_finalize tail as CellArchiveWriter.finalize, so one call site covers it -- but
+    _pack_cell_from_sources tail as CellArchiveWriter.finalize, so one call site covers it -- but
     the spec claims all three, so all three are asserted.
 
     The parts are written WITH group_by='plate' so their manifests agree on the grouping; concat

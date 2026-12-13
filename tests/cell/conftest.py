@@ -13,6 +13,7 @@ import scipy.sparse as sp
 
 from cellstream.cell import format as fmt
 from cellstream.cell.reader import open_cell
+from cellstream.manifest import EDIT_TOKEN
 from cellstream.packed.reader import PackedArchive
 
 
@@ -123,9 +124,11 @@ def assert_archives_equivalent(a, b):
     NOT a whole-file compare: manifest.json embeds `created_at` (writer.py), so two writes of
     the same input that straddle a second boundary produce different FILES with identical
     PAYLOADS. A whole-file filecmp would fail spuriously -- and if written as skip-on-mismatch,
-    would silently stop testing anything (Gemini #220 r2).
+    would silently stop testing anything (Gemini #220 r2). Every write also draws a random
+    `edit_token` (#354), so two manifests never agree on it.
 
-    Compares: manifest.json minus `created_at`; x_offsets; x_indptr; x_payload bytes; obs/var
+    Compares: manifest.json minus `created_at` and `edit_token`; x_offsets; x_indptr; x_payload
+    bytes; obs/var
     (pandas equality); uns (dict equality); groups.json when present on either side (dict
     equality -- present on only one side is itself a failure). obs/var/uns/groups.json are
     compared via their LOADED VALUES, not raw bytes -- that IS the contract that matters, not
@@ -136,8 +139,9 @@ def assert_archives_equivalent(a, b):
     returning {} (PR4 review finding 1) sailed through every existing test undetected
     (PR4 review finding 2).
     """
-    ma = {k: v for k, v in PackedArchive(a).manifest.items() if k != "created_at"}
-    mb = {k: v for k, v in PackedArchive(b).manifest.items() if k != "created_at"}
+    per_write = ("created_at", EDIT_TOKEN)
+    ma = {k: v for k, v in PackedArchive(a).manifest.items() if k not in per_write}
+    mb = {k: v for k, v in PackedArchive(b).manifest.items() if k not in per_write}
     assert ma == mb, (
         f"manifest differs:\n{json.dumps(ma, indent=2, sort_keys=True)}\n"
         f"!=\n{json.dumps(mb, indent=2, sort_keys=True)}"

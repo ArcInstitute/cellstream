@@ -49,6 +49,17 @@ class ArchiveLockedError(CellstreamError):
     """Another process holds the write lock on the archive."""
 
 
+class ArchiveChangedError(CellstreamError):
+    """The archive changed since the handle that tried to edit it read it.
+
+    A metadata edit (``CellStore.update_obs`` / ``update_var`` / ``update_header``) compares the
+    edit token the store read -- ``manifest.json``'s ``edit_token`` -- with the archive's, and
+    raises this when they differ: another handle edited the archive, or it was written again at
+    the same path. Nothing was written, and the store is left as it was. Reopen the archive and
+    redo the edit (#354).
+    """
+
+
 class IncompatibleSchemaError(CellstreamError):
     """The manifest.json schema_version is not supported by this cellstream version."""
 

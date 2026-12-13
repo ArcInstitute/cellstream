@@ -228,101 +228,6 @@ def test_unrollbackable_flush_survives_a_baseexception_from_the_truncate(tmp_pat
         pass  # the lock was released, not stranded
 
 
-def test_an_interrupt_in_the_scratch_sweep_cannot_skip_the_truncate(tmp_path, monkeypatch):
-    """Ordering test: the best-effort scratch sweep must run AFTER the truncate.
-
-    With the sweep first, an interrupt inside it skips the truncate entirely -- the
-    bookkeeping is restored while the already-appended staging bytes stay, which is
-    precisely the inconsistent writer #282 item 10 is about. The interrupt is allowed to
-    win over the original error; it just must not win BEFORE the file is consistent.
-    (codex, checkpoint 2.)
-    """
-    monkeypatch.setenv("CELLSTREAM_DISABLE_RUST", "1")  # the arm that appends per row
-    from pathlib import Path as _Path
-
-    out = tmp_path / "sweep.shad"
-    w = CellArchiveWriter(out, n_vars=N_VARS, value_dtype="int32", encode_block_rows=1)
-    try:
-        w.add_block(_clean(4, 0))
-        before = w._staging.stat().st_size
-
-        real_glob = _Path.glob
-
-        def boom(self, pattern, *a, **k):
-            if pattern.endswith(".part*"):
-                raise KeyboardInterrupt("ctrl-c during the scratch sweep")
-            return real_glob(self, pattern, *a, **k)
-
-        monkeypatch.setattr(_Path, "glob", boom)
-        with pytest.raises(KeyboardInterrupt):
-            w.add_block(_dup_block())  # row 0 encodes and appends, row 1 is rejected
-        monkeypatch.undo()
-
-        assert w._staging.stat().st_size == before, (
-            "the interrupt in the sweep skipped the truncate -- staging was left inconsistent"
-        )
-    finally:
-        if not w._finalized:
-            w.abort()
-
-
-def _dup_rows(n_rows):
-    """Every row carries a duplicate index, so the RUST encoder is what rejects it.
-
-    Column bounds are legal, so `_validate_col_indices` passes and the block reaches
-    encode_cells_block -- which is the arm that spawns per-worker `.partN` files.
-    """
-    indptr = np.arange(0, 3 * (n_rows + 1), 3, dtype=np.int32)
-    indices = np.tile(np.array([0, 2, 2], dtype=np.int32), n_rows)
-    data = np.ones(3 * n_rows, dtype=np.int32)
-    return sp.csr_matrix((data, indices, indptr), shape=(n_rows, N_VARS))
-
-
-def test_rejected_rust_flush_leaves_no_worker_scratch(tmp_path, monkeypatch):
-    """The Rust arm's per-worker scratch is part of the staging state the rollback owes.
-
-    encode_cells_block writes `<staging>.partN` per worker and removes them only on its
-    successful concat path, so a rejected Rust flush used to leave one coalesced block's
-    worth of scratch sitting in the staging dir until finalize()/abort(). Verified before
-    the fix: an 8-thread rejection left .part0..part7. (codex, checkpoint 2.)
-    """
-    from cellstream.cell._rust_dispatch import rust_available
-
-    monkeypatch.delenv("CELLSTREAM_DISABLE_RUST", raising=False)
-    if not rust_available():
-        pytest.skip("the .partN scratch only exists on the Rust arm")
-
-    out = tmp_path / "parts.shad"
-    w = CellArchiveWriter(out, n_vars=N_VARS, value_dtype="int32", encode_block_rows=1, threads=8)
-    try:
-        w.add_block(_clean(64, 0))
-        assert not list(w._tmpd.glob("*.part*")), "clean flush already left scratch behind"
-
-        with pytest.raises(ValueError, match="duplicate column index"):
-            w.add_block(_dup_rows(64))
-
-        stale = sorted(p.name for p in w._tmpd.glob("*.part*"))
-        assert stale == [], f"the rejected Rust flush left worker scratch: {stale}"
-
-        # ...and the writer still works, i.e. the sweep did not take anything it needed.
-        w.add_block(_clean(4, 1))
-        obs = pd.DataFrame(index=[f"c{i}" for i in range(w._n_obs)])
-        var = pd.DataFrame(index=[f"g{i}" for i in range(N_VARS)])
-        w.finalize(obs=obs, var=var)
-    finally:
-        if not w._finalized:
-            w.abort()
-
-    st = cellstream.open(out)
-    try:
-        dense = st.gather_rows(np.arange(st.n_obs, dtype=np.int64)).toarray()
-    finally:
-        st.close()
-    np.testing.assert_array_equal(
-        dense, np.vstack([_clean(64, 0).toarray(), _clean(4, 1).toarray()])
-    )
-
-
 class _BoomOnAppend(list):
     """A list whose append() raises -- the injection point for a post-encode failure."""
 
@@ -338,11 +243,14 @@ def test_failure_during_the_bookkeeping_rolls_the_staging_back(tmp_path, monkeyp
     would leave the whole file green. This injects a failure AFTER a successful encode
     (which has already appended frames to staging) and at the second bookkeeping
     statement, so `_frame_lens` carries an entry that must be undone alongside the
-    staging bytes. (codex, checkpoint 2.)
+    staging bytes. With payload_checksum the running digest must be rolled back too, which
+    verify_payload() checks.
     """
     monkeypatch.setenv("CELLSTREAM_DISABLE_RUST", "1")
     out = tmp_path / "bk.shad"
-    w = CellArchiveWriter(out, n_vars=N_VARS, value_dtype="int32", encode_block_rows=1)
+    w = CellArchiveWriter(
+        out, n_vars=N_VARS, value_dtype="int32", encode_block_rows=1, payload_checksum=True
+    )
     try:
         w.add_block(_clean(4, 0))
         before = (
@@ -353,7 +261,7 @@ def test_failure_during_the_bookkeeping_rolls_the_staging_back(tmp_path, monkeyp
             w._max_value,
             w._n_obs,
         )
-        assert before[0] > 0, "the first block must have written frames, or this proves nothing"
+        assert before[0] > w._payload_start, "the first block wrote no frames: this proves nothing"
 
         w._row_nnz = _BoomOnAppend(w._row_nnz)
         with pytest.raises(MemoryError):
@@ -382,6 +290,7 @@ def test_failure_during_the_bookkeeping_rolls_the_staging_back(tmp_path, monkeyp
     st = cellstream.open(out)
     try:
         dense = st.gather_rows(np.arange(st.n_obs, dtype=np.int64)).toarray()
+        assert st.has_payload_checksum and st.verify_payload()
     finally:
         st.close()
     expected = np.vstack([_clean(4, 0).toarray(), _clean(4, 2).toarray()])

@@ -6,14 +6,17 @@ plus a ``slice``, which is expanded here because `gather_rows` has no slice hand
 validation and its error types belong to `gather_rows`; this proxy adds the slice case and
 otherwise stays out of the way.
 
-Alongside `.X` the view carries what such a consumer reaches for: `obs`, `var`, `var_names`,
-`uns`, the annotation matrices, `shape`/`n_obs`/`n_vars`, `isbacked`, and a `file` handle whose
-`close()` calls the store's -- enough for a consumer that keeps a bounded cache of open datasets
-and evicts through ``adata.file.close()``.
+Alongside `.X` the view carries what such a consumer reaches for: `obs`, `obs_names`, `var`,
+`var_names`, `uns`, the annotation matrices, `shape`/`n_obs`/`n_vars`, `isbacked`, and a `file`
+handle whose `close()` calls the store's -- enough for a consumer that keeps a bounded cache of
+open datasets and evicts through ``adata.file.close()``. `obs_names` is the store's: `obs.index`,
+read from obs.parquet's index alone while `obs` is not loaded.
+
+`.X` also reports what a ``csr_matrix`` reports about itself -- `shape`, `ndim`, `dtype`, `nnz`,
+`size` and `getnnz()` -- from the store's metadata, without decoding a row (#348).
 
 This is deliberately the narrow row-read contract a training dataloader uses, not the whole of
-backed AnnData. ``obs_names`` is not provided (``.obs.index`` serves it), and `.X` takes a row
-selector only -- there is no two-axis ``X[rows, cols]``.
+backed AnnData: `.X` takes a row selector only -- there is no two-axis ``X[rows, cols]``.
 """
 
 from __future__ import annotations
@@ -63,6 +66,56 @@ class _XProxy:
             # asks for threads has to accept the keyword.
             return self._store.gather_rows(key)
         return self._store.gather_rows(key, n_threads=self._n_threads)
+
+    # What a csr_matrix reports about itself (#348), read from the store's metadata -- nothing
+    # here decodes a row. A duck-typed store needs `shape`, `indptr` and `_x_out_dtype` for
+    # these; `X[...]` itself still needs only `gather_rows`.
+    @property
+    def shape(self):
+        return self._store.shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        """The dtype ``X[rows]`` returns -- :meth:`CellStore.gather_rows`' default ``out_dtype``:
+        float64 for a float64 archive, float32 for every other. Not the width stored on disk."""
+        return np.dtype(self._store._x_out_dtype)
+
+    @property
+    def nnz(self) -> int:
+        return self.getnnz()
+
+    @property
+    def size(self) -> int:
+        """Stored values, as ``csr_matrix.size`` counts them: the same number as :attr:`nnz`, not
+        ``n_obs * n_vars``."""
+        return self.getnnz()
+
+    def getnnz(self, axis=None):
+        """Stored values in the whole matrix (``axis=None``) or in each row (``axis=1``), as
+        ``scipy.sparse.csr_matrix.getnnz`` reports them, negative axes included.
+
+        Both come from the store's ``indptr``. Per column (``axis=0``) raises
+        ``NotImplementedError``: a cell's column indices exist only inside its encoded frame, so
+        counting them would decode the whole matrix. Count over the rows you need instead --
+        ``X[rows].getnnz(axis=0)``.
+        """
+        indptr = self._store.indptr
+        if axis is None:
+            return int(indptr[-1])
+        if axis < 0:
+            axis += 2
+        if axis == 1:
+            return np.diff(indptr)
+        if axis == 0:
+            raise NotImplementedError(
+                "getnnz(axis=0) would decode every row: a cell's column indices exist only inside "
+                "its encoded frame. Use X[rows].getnnz(axis=0) on the rows you need."
+            )
+        raise ValueError("axis out of bounds")
 
 
 #: The only ``OSError`` errnos a *correct* close can raise: the fd is already closed, or the
@@ -147,6 +200,11 @@ class AnnDataView:
     @property
     def obs(self):
         return self._store.obs
+
+    @property
+    def obs_names(self):
+        # The store's, which reads obs.parquet's index rather than loading obs.
+        return self._store.obs_names
 
     @property
     def var(self):

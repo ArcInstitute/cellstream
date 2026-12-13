@@ -14,7 +14,13 @@ from cellstream.errors import LossyCastError, NonIntegerCountsError
 # built in between reported rust_available() == True and then AttributeError'd, and
 # reorder_frames' own `if not rust_available(): <python fallback>` could never fire.
 # The set MUST stay in lockstep with the call sites below. (#282 item 4)
-_CELL_ENTRY_POINTS = ("decode_cells", "encode_cells", "encode_cells_block", "reorder_frames")
+_CELL_ENTRY_POINTS = (
+    "decode_cells",
+    "encode_cells",
+    "encode_cells_block",
+    "reorder_frames",
+    "copy_frames",
+)
 
 try:
     from cellstream.v2 import _rust
@@ -365,3 +371,39 @@ def reorder_frames(staging_path, out_path, in_offsets, perm):
 
         return _reorder_frames_python(staging_path, out_path, in_offsets, perm)
     return _rust.reorder_frames(str(staging_path), str(out_path), in_offsets, perm)
+
+
+def copy_frames(out, sources, in_offsets, perm, *, compute_sha256):
+    """Write the frames of ``sources`` (``writer._PayloadSource`` regions whose concatenation is the
+    input-order payload) to the open file ``out`` at its position, in ``perm`` order. Returns the
+    sha256 hex of the bytes written when ``compute_sha256``, else None. Routes to the pure-Python
+    implementation when Rust is unavailable."""
+    from . import writer
+
+    in_offsets = np.ascontiguousarray(in_offsets, dtype=np.int64)
+    perm = np.ascontiguousarray(perm, dtype=np.int64)
+    if not rust_available():
+        return writer._copy_frames_python(
+            out, sources, in_offsets, perm, compute_sha256=compute_sha256
+        )
+    # The kernel writes through out's fd with positioned writes: flush the buffer first, then move
+    # the file position past what it wrote.
+    out.flush()
+    start = out.tell()
+    n, digest = _rust.copy_frames(
+        out.fileno(),
+        start,
+        [s.fd for s in sources],
+        [str(s.path) for s in sources],
+        np.array([s.base for s in sources], dtype=np.int64),
+        np.array([s.length for s in sources], dtype=np.int64),
+        in_offsets,
+        perm,
+        compute_sha256,
+        writer._COPY_PIECE_BYTES,
+        writer._COPY_BATCH_BYTES,
+        writer._COPY_BATCH_RUNS,
+        writer._COPY_READ_THREADS,
+    )
+    out.seek(start + n)
+    return digest

@@ -270,6 +270,18 @@ def archive_var(path):
     return h5ad_io.read_var(p)
 
 
+def write_obs_parquet_before_345(obs, path) -> None:
+    """``cellstream.header.write_obs_parquet`` as it was before #345, which recorded no
+    categoricals. Monkeypatched in, it builds an archive written before that: its obs.parquet
+    reads an integer, float or boolean categorical back as plain values."""
+    import os
+
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    obs.to_parquet(tmp, compression="zstd", index=True)
+    os.replace(tmp, path)
+
+
 def _reject_multimatrix(manifest: dict, path: Path, who: str) -> None:
     """Fail loud, and IDENTICALLY per container, on a v4 (multi-matrix) archive.
 

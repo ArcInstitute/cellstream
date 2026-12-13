@@ -1,15 +1,50 @@
 cellstream — authors and contributors
 =====================================
 
-Issue and pull-request numbers refer to the private development repository this tree was
-seeded from. They are not numbers in this repository, and the public `CHANGELOG.md` begins at
-0.9.0, so they cannot be looked up here.
+Bare issue and pull-request numbers refer to the private development repository. They cannot be
+looked up from the public repository, whose issues are numbered separately and whose
+`CHANGELOG.md` begins at 0.9.0. Numbers written `ArcInstitute/cellstream#N` refer to the public
+repository.
 
 Maintainer
 ----------
 
 Alexander Dobin (@alexdobin)
     Author and maintainer.
+
+
+Code contributed
+----------------
+
+Göktuğ Özkan, MD (@goktugozkanmd)
+    The fix for ArcInstitute/cellstream#2, in ArcInstitute/cellstream#4 — the public
+    repository's first pull request. A write deletes its `<archive>.lock` sidecar when it
+    releases the lock, unlinking it while still holding the `flock` and making every acquirer
+    check, after its own `flock`, that it locked the live file; and a staging directory that
+    cannot be removed is named in a warning instead of failing a write that succeeded. Taken
+    with review changes: the check also asks the descriptor for its link count, since across
+    hosts of a network filesystem a path lookup can return a deleted file, and the retries
+    pause.
+
+Joseph Min (@Lioscro)
+    0.12.0 — fewer copies of the payload (#357, #358, #359, taken with review changes). The
+    Rust encoder appends the rows its threads encode to the payload in row order, instead of
+    staging a `.partN` file per worker and reading it back; `concat_cell_archives` and
+    `CellArchiveWriter.finalize` copy frames straight into the packed file in one pass; and
+    `CellArchiveWriter` writes its frames in place in the packed file when `tmp_dir` is unset or
+    the output's own directory, where a `finalize` that keeps the input order copies none of
+    them. Also `member_sha256=True`, which returns the sha256 of every member of the packed
+    file. Measured: a 53 GiB concatenation took 82 s instead of 221 s on node-local SSDs and
+    1,511 s instead of 8,103 s on NFS, and a 10 GiB push write's `finalize` 1.2 s instead of
+    13.5 s.
+
+Tiffany Chu (@tiffanyformosa)
+    0.12.0 — `CellStore.obs_names` / `var_names`, and the exact obs-index check in `update_obs`
+    (#360, closing #355). `CellStore.update_header` and the `AnnDataView.X` attributes, from her
+    issues #348 and #349 and her pull request #350, taken with review changes as #353.
+
+    0.11.0 — `repr()` for `CellStore` and `AnnDataView`, from her pull request #336, taken with
+    review changes as #337.
 
 
 Reviewed, reported and diagnosed
@@ -66,6 +101,11 @@ Jeremy Sullivan (@sullivanj91)
     #215: the `ad` in `shardad` communicated that the format is a variant of `h5ad`, and
     dropping it in the rename would throw that away. The design spec had proposed `.csa`
     ("CellStream Archive"); it now reads `.csad` ("CellStream AnnData archive").
+
+    Reported ArcInstitute/cellstream#2: every write left its `<archive>.lock` beside the
+    archive, and a staging cleanup that failed on NFS left a `cellstream_cell_*` directory there,
+    one of which was sealed into an immutable dataset version. The report named the
+    unlink-while-holding protocol the fix uses, and the race it must guard against.
 
 
 AI agents

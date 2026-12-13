@@ -54,7 +54,7 @@ def test_pack_failure_leaves_no_tmp(tmp_path, monkeypatch, exc):
     real = packed_writer._write_member
     calls = {"n": 0}
 
-    def boom(out, src_path, *, delete_after):
+    def boom(out, src_path, *, delete_after, hasher=None):
         calls["n"] += 1
         if calls["n"] == 2:
             raise exc

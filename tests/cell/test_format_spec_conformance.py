@@ -569,6 +569,17 @@ def test_every_writer_satisfies_the_open_time_invariants(tmp_path):
             store.close()
 
 
+def _assert_only_the_edit_token_changed(before, after):
+    """Sections 2.4 and 6.7: an edit carries manifest.json over with one change, a new
+    edit_token -- a non-empty string, not the one the edit replaced. (As JSON: section 1 makes
+    its whitespace non-normative.)"""
+    old, new = dict(before.manifest), dict(after.manifest)
+    old_token, new_token = old.pop("edit_token"), new.pop("edit_token")
+    assert isinstance(new_token, str) and new_token, "sec 6.7: the token is a non-empty string"
+    assert new_token != old_token, "sec 2.4: every edit replaces the edit token"
+    assert new == old, "sec 2.4: the rest of manifest.json is carried over"
+
+
 def test_cell_metadata_edit_rewrites_only_the_tail(tmp_path):
     """Section 2.4: a metadata edit -- here ``CellStore.update_obs``, which calls the packed
     writer's update_obs_packed -- truncates at shard_region_end and re-appends the metadata
@@ -597,12 +608,88 @@ def test_cell_metadata_edit_rewrites_only_the_tail(tmp_path):
     data = ("x_payload", "x_offsets", "x_indptr")
     assert [after.members[n] for n in data] == [before.members[n] for n in data]
     assert after.member_order == before.member_order  # sec 2.3: the data members still lead
-    assert after.member("manifest.json") == before.member("manifest.json")
+    _assert_only_the_edit_token_changed(before, after)
     assert after.member("groups.json") == before.member("groups.json")
     assert (after.to_csr() != before.to_csr()).nnz == 0
     obs = pd.read_parquet(io.BytesIO(after.member("obs.parquet")))
     assert list(obs.index) == list(new_obs.index) and (obs["added"] == 1).all()
     assert not path.with_suffix(path.suffix + ".tailbak").exists(), "the edit did not complete"
+
+
+def test_cell_header_edit_carries_obs_parquet_over(tmp_path):
+    """Section 2.4: an edit that leaves obs alone -- here ``CellStore.update_header`` of uns and
+    obsm (#349) -- rewrites header.h5ad and carries obs.parquet over byte-for-byte, along with
+    every byte below shard_region_end and groups.json; manifest.json gets a new edit token."""
+    path = _write(tmp_path, "pfordelta_grouped")
+    before = _SpecReader(path)
+    store = cellstream.open(path)
+    try:
+        store.update_header(
+            uns={"note": "edited"}, obsm={"X_new": np.ones((store.n_obs, 2), dtype=np.float32)}
+        )
+    finally:
+        store.close()
+
+    after = _SpecReader(path)
+    sre = before.shard_region_end
+    assert after.shard_region_end == sre
+    assert after.raw[:sre] == before.raw[:sre], "the edit changed a byte below shard_region_end"
+    data = ("x_payload", "x_offsets", "x_indptr")
+    assert [after.members[n] for n in data] == [before.members[n] for n in data]
+    for name in ("obs.parquet", "groups.json"):
+        assert after.member(name) == before.member(name), name
+    _assert_only_the_edit_token_changed(before, after)
+    assert after.member("header.h5ad") != before.member("header.h5ad")
+    assert not path.with_suffix(path.suffix + ".tailbak").exists(), "the edit did not complete"
+
+
+def test_every_cell_writer_writes_a_fresh_edit_token(tmp_path):
+    """Section 6.7: each write stores an edit_token, a string drawn anew -- also when the same
+    input is written again at the same path, so that no handle opened on the archive it replaced
+    holds the new archive's token. Every writer: one-shot, push and concat."""
+    from cellstream.cell.archive_writer import CellArchiveWriter, concat_cell_archives
+
+    first = _SpecReader(_write(tmp_path, "pfordelta")).manifest["edit_token"]
+    path = _write(tmp_path, "pfordelta")  # the same input, written again at the same path
+    tokens = [first, _SpecReader(path).manifest["edit_token"]]
+
+    x, a = _counts(), _adata(_counts())
+    push = tmp_path / "push.csad"
+    w = CellArchiveWriter(push, n_vars=x.shape[1], codec="pfordelta", value_dtype="uint16")
+    w.add_block(sp.csr_matrix(x))
+    w.finalize(obs=a.obs, var=a.var)
+    tokens.append(_SpecReader(push).manifest["edit_token"])
+    cat = tmp_path / "concat.csad"
+    concat_cell_archives([path, push], cat)
+    tokens.append(_SpecReader(cat).manifest["edit_token"])
+
+    assert all(isinstance(t, str) and t for t in tokens), tokens
+    assert len(set(tokens)) == len(tokens), "sec 6.7: every write draws a new token"
+
+
+@pytest.mark.parametrize("token", [None, 12345, ["a", "list"]], ids=["absent", "int", "list"])
+def test_a_reader_does_not_gate_on_the_edit_token(tmp_path, token):
+    """Section 6.7: a reader MUST NOT gate reading on edit_token. An archive written before it
+    existed has none, and its value means nothing to a reader: removed, or of another type, the
+    archive opens and decodes the same. An editor compares the value it finds, whatever it is,
+    and replaces it with a new string."""
+    path = _write(tmp_path, "pfordelta_grouped")
+    spec = _SpecReader(path)
+    expected = spec.to_csr()
+    man = {k: v for k, v in spec.manifest.items() if k != "edit_token"}
+    if token is not None:
+        man["edit_token"] = token
+    _rewrite_member(path, "manifest.json", json.dumps(man, indent=2).encode())
+    assert ("edit_token" in _SpecReader(path).manifest) == (token is not None)
+
+    with cellstream.open(path) as store:
+        lib = store.gather_rows(np.arange(store.n_obs))
+        assert store.group_spans()
+        store.update_header(uns={"note": "edited"})
+    assert abs(sp.csr_matrix(lib, dtype="float64") - expected).nnz == 0
+    after = _SpecReader(path)
+    assert isinstance(after.manifest["edit_token"], str) and after.manifest["edit_token"]
+    assert abs(after.to_csr() - expected).nnz == 0
 
 
 def test_appendix_a_numbers(tmp_path):
@@ -948,6 +1035,29 @@ def test_reject_misaligned_payload_member(tmp_path):
     _rewrite_footer(p, lambda ms: ms[0].__setitem__("offset", ms[0]["offset"] + 1))
     with pytest.raises(PackedArchiveError, match="not 4096-byte aligned"):
         cellstream.open(p)
+
+
+def test_reject_an_edit_after_the_edit_token_changed(tmp_path):
+    """Sections 2.4 and 6.7 -- the editor's side of the token. A store reads edit_token when it
+    opens; replacing it on disk afterwards, which is what another handle's edit does, must make
+    the store's edit refuse before writing anything. The token is what is compared: the file
+    keeps its length and every other byte. Positive control: the same edit without the damage,
+    test_cell_metadata_edit_rewrites_only_the_tail."""
+    path = _write(tmp_path, "pfordelta_grouped")
+    store = cellstream.open(path)
+    try:
+        new_obs = store.obs.copy()
+        new_obs["added"] = 1
+        man = dict(_SpecReader(path).manifest)
+        man["edit_token"] = "0" * len(man["edit_token"])
+        _rewrite_member(path, "manifest.json", json.dumps(man, indent=2).encode())
+        damaged = path.read_bytes()
+        with pytest.raises(cellstream.ArchiveChangedError, match="changed since this store"):
+            store.update_obs(new_obs)
+    finally:
+        store.close()
+    assert path.read_bytes() == damaged, "a refused edit must not write"
+    assert not path.with_suffix(path.suffix + ".tailbak").exists()
 
 
 def _rewrite_member(path, name, blob):

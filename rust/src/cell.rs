@@ -20,9 +20,8 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-// BufWriter buffers encode_block's many small per-frame writes; the serial concat uses raw
-// File since it already reads/writes in 1 MiB chunks (BufReader dropped -- Gemini #212 r1).
-// Seek/SeekFrom: reorder_frames does random-access reads of the staging file (#219 Task 5).
+// Seek/SeekFrom: reorder_frames does random-access reads of the staging file, and the encode
+// writer reads the payload length from its open fd. BufWriter buffers reorder_frames's output.
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 
 use crate::decode::{Cast, CastBack, ColIndex, DecodeError, WideVal};
@@ -867,12 +866,24 @@ fn encode_one_frame<D: CountU32 + FloatVal, I: IdxU32>(
     }
 }
 
-/// Encode a contiguous block of output rows [row_lo, row_hi) into `staging_path`, in row order.
-/// Returns (per-row frame byte lengths, local max value). `perm=Some` gathers source rows via the
-/// storage permutation (`encode_cells`); `perm=None` walks `row_lo..row_hi` directly -- the block
-/// is already in input/identity order, so no gather is needed (`encode_cells_block`, #219 Task 5).
+/// One encoded chunk of consecutive output rows, handed from an encode worker to the writer.
+/// Recycled through `PipeState::pool`, so chunk buffers are reused.
+#[derive(Default)]
+struct Chunk {
+    /// The rows' frames, concatenated in row order.
+    bytes: Vec<u8>,
+    /// Per-row frame byte lengths, in row order.
+    lens: Vec<i64>,
+    /// Largest value stored in the chunk's rows.
+    max_v: u64,
+}
+
+/// Encode output rows [row_lo, row_hi) into `chunk` (cleared first), in row order. `perm=Some`
+/// gathers source rows via the storage permutation (`encode_cells`); `perm=None` walks
+/// `row_lo..row_hi` directly -- the block is already in input/identity order, so no gather is
+/// needed (`encode_cells_block`).
 #[allow(clippy::too_many_arguments)]
-fn encode_block<D: CountU32 + FloatVal, I: IdxU32>(
+fn encode_rows<D: CountU32 + FloatVal, I: IdxU32>(
     enc: FrameEnc,
     data: &[D],
     indices: &[I],
@@ -880,52 +891,132 @@ fn encode_block<D: CountU32 + FloatVal, I: IdxU32>(
     perm: Option<&[i64]>,
     row_lo: usize,
     row_hi: usize,
-    staging_path: &std::path::Path,
+    scratch: &mut CellScratch,
+    chunk: &mut Chunk,
     check_duplicates: bool,
     allow_lossy: bool,
-) -> Result<(Vec<i64>, u64), EncodeError> {
-    let mut w = BufWriter::new(File::create(staging_path)?);
-    let mut lens = Vec::with_capacity(row_hi - row_lo);
-    let mut scratch = CellScratch::default();
+) -> Result<(), EncodeError> {
+    chunk.bytes.clear();
+    chunk.lens.clear();
     let mut max_v: u64 = 0;
     // perm bounds validated in the typed entry before spawning; index directly.
-    match perm {
-        Some(perm) => {
-            for &p in &perm[row_lo..row_hi] {
-                let i = p as usize;
-                let (s, e) = (indptr[i] as usize, indptr[i + 1] as usize);
-                let len = encode_one_frame(
-                    enc,
-                    &indices[s..e],
-                    &data[s..e],
-                    &mut scratch,
-                    &mut max_v,
-                    check_duplicates,
-                    allow_lossy,
-                )?;
-                w.write_all(&scratch.frame)?;
-                lens.push(len as i64);
-            }
+    for r in row_lo..row_hi {
+        let i = perm.map_or(r, |p| p[r] as usize);
+        let (s, e) = (indptr[i] as usize, indptr[i + 1] as usize);
+        let len = encode_one_frame(
+            enc,
+            &indices[s..e],
+            &data[s..e],
+            scratch,
+            &mut max_v,
+            check_duplicates,
+            allow_lossy,
+        )?;
+        chunk.bytes.extend_from_slice(&scratch.frame);
+        chunk.lens.push(len as i64);
+    }
+    chunk.max_v = max_v;
+    Ok(())
+}
+
+/// Encode pipeline limits. A chunk holds at most `CHUNK_MAX_NNZ` stored values (one row may
+/// overshoot) and `CHUNK_MAX_ROWS` rows. At most `2 * n_workers` chunks are alive at once, each
+/// about 12 MiB (<= 12 B per value plus row framing, x2 for retained Vec capacity, plus
+/// <= 0.5 MiB of lens): about 25 MiB per worker, independent of `n_obs` and block size.
+const CHUNK_MAX_NNZ: i64 = 1 << 19;
+const CHUNK_MIN_NNZ: i64 = 1 << 14;
+const CHUNK_MAX_ROWS: usize = 1 << 16;
+
+/// Row boundaries of the encode chunks: chunk `c` is rows `bounds[c]..bounds[c + 1]`. A chunk
+/// closes once it holds `nnz_cap` stored values or `CHUNK_MAX_ROWS` rows, so it exceeds the cap
+/// only through its last row. The cap is `total / (4 * n_threads)` clamped to
+/// `CHUNK_MIN_NNZ..=CHUNK_MAX_NNZ`, so inputs under `4 * n_threads * CHUNK_MIN_NNZ` values
+/// get fewer than 4 chunks per worker.
+fn plan_chunks(out_indptr: &[i64], n_threads: usize) -> Vec<usize> {
+    let n_obs = out_indptr.len() - 1;
+    let total = out_indptr[n_obs];
+    let div = i64::try_from(n_threads.max(1).saturating_mul(4)).unwrap_or(i64::MAX);
+    let nnz_cap = (total / div).clamp(CHUNK_MIN_NNZ, CHUNK_MAX_NNZ);
+    let mut bounds = vec![0usize];
+    let mut lo = 0;
+    while lo < n_obs {
+        let base = out_indptr[lo];
+        let mut hi = lo + 1;
+        while hi < n_obs && hi - lo < CHUNK_MAX_ROWS && out_indptr[hi] - base < nnz_cap {
+            hi += 1;
         }
-        None => {
-            for i in row_lo..row_hi {
-                let (s, e) = (indptr[i] as usize, indptr[i + 1] as usize);
-                let len = encode_one_frame(
-                    enc,
-                    &indices[s..e],
-                    &data[s..e],
-                    &mut scratch,
-                    &mut max_v,
-                    check_duplicates,
-                    allow_lossy,
-                )?;
-                w.write_all(&scratch.frame)?;
-                lens.push(len as i64);
-            }
+        bounds.push(hi);
+        lo = hi;
+    }
+    bounds
+}
+
+/// State shared by the encode workers and the writer. Chunk `k` may start only while
+/// `k < next_write + ring.len()`, which bounds the chunks alive at once.
+struct PipeState {
+    /// Next chunk index a worker will claim.
+    next_claim: usize,
+    /// Next chunk index the writer will write; every earlier chunk is on disk.
+    next_write: usize,
+    /// Finished chunks (or the error of a chunk), slot `k % ring.len()` for chunk `k`.
+    ring: Vec<Option<Result<Chunk, EncodeError>>>,
+    /// Chunks the writer is done with, for reuse.
+    pool: Vec<Chunk>,
+    /// Set when the writer stops early: workers claim nothing more.
+    abort: bool,
+    /// Set when a worker panicked: the writer stops waiting for its chunk.
+    panicked: bool,
+}
+
+struct Pipeline {
+    state: std::sync::Mutex<PipeState>,
+    /// Workers wait here for window space; notified when `next_write` advances or on abort.
+    space: std::sync::Condvar,
+    /// The writer waits here for chunk `next_write`.
+    ready: std::sync::Condvar,
+}
+
+impl Pipeline {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PipeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Stops the workers when the scope body ends or unwinds, so none waits forever.
+struct AbortOnDrop<'a>(&'a Pipeline);
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.lock().abort = true;
+        self.0.space.notify_all();
+    }
+}
+
+/// Wakes the writer when a worker panics; otherwise the writer would wait for its chunk forever.
+struct PanicFlag<'a>(&'a Pipeline);
+impl Drop for PanicFlag<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().panicked = true;
+            self.0.ready.notify_all();
         }
     }
-    w.flush()?;
-    Ok((lens, max_v))
+}
+
+/// Truncates the payload back to `keep_len` on drop unless disarmed; `wrote` skips the no-op
+/// truncate when nothing was written. The result is ignored; the caller still gets the original
+/// error, and `CellArchiveWriter._flush` truncates to its own mark as well.
+struct PayloadRollback<'a> {
+    out: &'a File,
+    keep_len: u64,
+    wrote: bool,
+    armed: bool,
+}
+impl Drop for PayloadRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.wrote {
+            let _ = self.out.set_len(self.keep_len);
+        }
+    }
 }
 
 /// (x_offsets, x_indptr, total_nnz, max_value, payload_sha256_hex_opt, frame_lens) — the
@@ -1005,9 +1096,6 @@ fn encode_cells_typed<D: CountU32 + FloatVal + Sync, I: IdxU32 + Sync>(
     let total_nnz = total as u64;
 
     let payload_path = std::path::PathBuf::from(payload_out_path);
-    let part_path = |b: usize| -> std::path::PathBuf {
-        std::path::PathBuf::from(format!("{payload_out_path}.part{b}"))
-    };
 
     // Empty archive/block: (re)create the payload when NOT appending; when appending, only
     // ensure it exists -- an empty encode_cells_block call must never truncate a prior block's
@@ -1025,95 +1113,148 @@ fn encode_cells_typed<D: CountU32 + FloatVal + Sync, I: IdxU32 + Sync>(
         return Ok((vec![0i64], out_indptr, 0, 0, sha, Vec::new()));
     }
 
-    // div_ceil can over-partition (e.g. n_obs=5, workers=4 -> per=2 -> only 3 non-empty
-    // chunks, and a spurious w=3 with row_lo=6 > row_hi=5 whose row_hi-row_lo underflows
-    // usize). Recompute the worker count FROM `per` so every worker owns a non-empty range:
-    // n_workers = div_ceil(n_obs, per) guarantees (n_workers-1)*per < n_obs, i.e. row_lo <
-    // row_hi for the last worker. n_obs >= 1 here (n_obs==0 returned above) => per >= 1 =>
-    // n_workers >= 1 (Gemini #212 r4).
-    let per = n_obs.div_ceil(n_threads.max(1).min(n_obs));
-    let n_workers = n_obs.div_ceil(per);
+    // Workers encode chunks of consecutive rows; this thread appends the finished chunks to the
+    // payload in row order, so each encoded byte is written once and never re-read. It consumes
+    // chunks strictly in order and stops at the first error, so the error returned is the first
+    // in row order. Memory is bounded as described at CHUNK_MAX_NNZ.
+    let bounds = plan_chunks(&out_indptr, n_threads);
+    let n_chunks = bounds.len() - 1;
+    let n_workers = n_threads.max(1).min(n_chunks);
+    let window = 2 * n_workers;
 
-    // Fixed contiguous partition (mirrors decode_cells_typed): worker w owns [w*per, ..).
-    // Each writes its own staging file, so no shared-output aliasing; join order == row order.
-    let block_out: Vec<(Vec<i64>, u64)> =
-        std::thread::scope(|scope| -> Result<Vec<(Vec<i64>, u64)>, EncodeError> {
-            let mut handles = Vec::with_capacity(n_workers);
-            for w in 0..n_workers {
-                let row_lo = w * per;
-                let row_hi = ((w + 1) * per).min(n_obs);
-                let sp = part_path(w);
-                handles.push(scope.spawn(move || {
-                    encode_block(
-                        enc,
-                        data,
-                        indices,
-                        indptr,
-                        perm,
-                        row_lo,
-                        row_hi,
-                        &sp,
-                        check_duplicates,
-                        allow_lossy,
-                    )
-                }));
-            }
-            let mut collected = Vec::with_capacity(n_workers);
-            for h in handles {
-                collected.push(h.join().expect("encode worker panicked")?);
-            }
-            Ok(collected)
-        })?;
+    // The payload is opened before any encode work. On an error the guard truncates it back to
+    // its length before the call (empty in create mode); a payload missing in append mode stays
+    // as an empty file. The length comes from the open fd, not a path stat that can be stale.
+    let out = if append {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&payload_path)?
+    } else {
+        File::create(&payload_path)?
+    };
+    let keep_len = if append {
+        (&out).seek(SeekFrom::End(0))?
+    } else {
+        0
+    };
+    let mut rollback = PayloadRollback {
+        out: &out,
+        keep_len,
+        wrote: false,
+        armed: true,
+    };
+    let mut w = &out;
 
-    // Serial concat in block order -> final payload (APPENDING when `append`); build x_offsets +
-    // frame_lens; optionally stream SHA-256.
+    let pipe = Pipeline {
+        state: std::sync::Mutex::new(PipeState {
+            next_claim: 0,
+            next_write: 0,
+            ring: (0..window).map(|_| None).collect(),
+            pool: Vec::new(),
+            abort: false,
+            panicked: false,
+        }),
+        space: std::sync::Condvar::new(),
+        ready: std::sync::Condvar::new(),
+    };
+
     let mut offsets = Vec::with_capacity(n_obs + 1);
     offsets.push(0i64);
     let mut frame_lens = Vec::with_capacity(n_obs);
     let mut acc: i64 = 0;
     let mut hasher = compute_checksum.then(Sha256::new);
     let mut max_v: u64 = 0;
-    {
-        let mut out = if append {
-            std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(&payload_path)?
-        } else {
-            File::create(&payload_path)?
-        };
-        let mut buf = vec![0u8; 1 << 20];
-        for (w, (lens, mx)) in block_out.iter().enumerate() {
-            if *mx > max_v {
-                max_v = *mx;
-            }
-            let sp = part_path(w);
-            let mut r = File::open(&sp)?;
-            loop {
-                let n = r.read(&mut buf)?;
-                if n == 0 {
-                    break;
+
+    std::thread::scope(|scope| -> Result<(), EncodeError> {
+        // Named, not `_`: the guard must live until the scope body ends.
+        let _stop = AbortOnDrop(&pipe);
+        for _ in 0..n_workers {
+            let (pipe, bounds) = (&pipe, &bounds);
+            scope.spawn(move || {
+                let _flag = PanicFlag(pipe);
+                let mut scratch = CellScratch::default();
+                loop {
+                    let (k, mut chunk) = {
+                        let mut st = pipe.lock();
+                        loop {
+                            if st.abort || st.next_claim >= n_chunks {
+                                return;
+                            }
+                            if st.next_claim < st.next_write + window {
+                                break;
+                            }
+                            st = pipe.space.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let k = st.next_claim;
+                        st.next_claim += 1;
+                        (k, st.pool.pop().unwrap_or_default())
+                    };
+                    let res = encode_rows(
+                        enc,
+                        data,
+                        indices,
+                        indptr,
+                        perm,
+                        bounds[k],
+                        bounds[k + 1],
+                        &mut scratch,
+                        &mut chunk,
+                        check_duplicates,
+                        allow_lossy,
+                    )
+                    .map(|()| chunk);
+                    pipe.lock().ring[k % window] = Some(res);
+                    pipe.ready.notify_all();
                 }
-                out.write_all(&buf[..n])?;
-                if let Some(h) = hasher.as_mut() {
-                    h.update(&buf[..n]);
+            });
+        }
+
+        for k in 0..n_chunks {
+            let res = {
+                let mut st = pipe.lock();
+                loop {
+                    if let Some(r) = st.ring[k % window].take() {
+                        break r;
+                    }
+                    // Only breaks the wait: the scope re-panics after joining the worker, so
+                    // this error is never returned to the caller.
+                    if st.panicked {
+                        return Err(EncodeError::Value(
+                            "encode_cells: an encode worker panicked".into(),
+                        ));
+                    }
+                    st = pipe.ready.wait(st).unwrap_or_else(|e| e.into_inner());
                 }
+            };
+            let chunk = res?;
+            rollback.wrote = true;
+            w.write_all(&chunk.bytes)?;
+            if let Some(h) = hasher.as_mut() {
+                h.update(&chunk.bytes);
             }
-            drop(r);
-            std::fs::remove_file(&sp)?;
-            for &len in lens {
+            max_v = max_v.max(chunk.max_v);
+            for &len in &chunk.lens {
                 acc += len;
                 offsets.push(acc);
-                frame_lens.push(len);
             }
+            frame_lens.extend_from_slice(&chunk.lens);
+            {
+                let mut st = pipe.lock();
+                st.next_write = k + 1;
+                st.pool.push(chunk);
+            }
+            pipe.space.notify_all();
         }
-        out.flush()?;
-    }
-    if acc != *offsets.last().unwrap() || offsets.len() != n_obs + 1 {
+        Ok(())
+    })?;
+
+    if offsets.len() != n_obs + 1 || frame_lens.len() != n_obs {
         return Err(EncodeError::Value(
             "encode_cells: internal offset accounting mismatch".into(),
         ));
     }
+    rollback.armed = false;
     let sha = hasher.map(|h| format!("{:x}", h.finalize()));
     Ok((offsets, out_indptr, total_nnz, max_v, sha, frame_lens))
 }
@@ -1226,9 +1367,13 @@ pub fn encode_cells(
 /// (frame_lens, block_nnz, block_max) — the encode_cells_block result.
 type EncodeBlockPyOut = (Py<PyArray1<i64>>, u64, u64);
 
-/// Encode ONE contiguous input-order block, APPENDING to the payload (#219 Task 5). No `perm`
-/// (the block IS in input order -- the storage permutation is paid later by `reorder_frames`),
-/// and no SHA (the writer hashes the FINAL storage-order payload in one pass, `_hash_file`).
+/// Encode ONE contiguous input-order block, APPENDING to the payload (#219 Task 5). No `perm`:
+/// the block IS in input order, and the caller applies any storage permutation later
+/// (`reorder_frames` in the streaming `write_cell_archive`, `copy_frames` in
+/// `CellArchiveWriter.finalize`). No SHA: the caller hashes the payload itself (the streaming
+/// write hashes the FINAL storage-order payload in one pass, `_hash_file`; `CellArchiveWriter`
+/// hashes it during `copy_frames`, or by reading the frames back when it writes in place in the
+/// input order and so copies nothing).
 ///
 /// `x_data`/`x_indices`/`x_indptr` describe a SELF-CONTAINED block CSR: `x_indptr[0] == 0`, sized
 /// to exactly this block's rows (the caller slices it, e.g. `source.read_block(lo, hi)`). Mirrors
@@ -1295,7 +1440,7 @@ pub fn encode_cells_block(
                         &payload_out_path,
                         n_threads,
                         true,  // append
-                        false, // compute_checksum: the writer hashes the whole payload once, later
+                        false, // compute_checksum: the caller hashes the payload itself
                         check_duplicates,
                         allow_lossy,
                     )
@@ -1473,4 +1618,60 @@ pub fn reorder_frames(
     })?;
 
     Ok(out_offsets.into_pyarray_bound(py).unbind())
+}
+
+#[cfg(test)]
+mod plan_chunks_tests {
+    use super::*;
+
+    fn indptr_of(widths: impl IntoIterator<Item = i64>) -> Vec<i64> {
+        let mut out = vec![0i64];
+        for w in widths {
+            out.push(out.last().unwrap() + w);
+        }
+        out
+    }
+
+    fn rows(bounds: &[usize]) -> impl Iterator<Item = usize> + '_ {
+        bounds.windows(2).map(|b| b[1] - b[0])
+    }
+
+    #[test]
+    fn a_run_of_empty_rows_still_splits_at_the_row_cap() {
+        let n_obs = 3 * CHUNK_MAX_ROWS + 5;
+        let bounds = plan_chunks(&indptr_of(std::iter::repeat_n(0, n_obs)), 4);
+        assert!(rows(&bounds).all(|n| n <= CHUNK_MAX_ROWS));
+        assert_eq!(bounds.len() - 1, 4);
+    }
+
+    #[test]
+    fn a_chunk_exceeds_the_value_cap_only_through_its_last_row() {
+        // Total nnz is far above 4 * CHUNK_MAX_NNZ, so the cap is CHUNK_MAX_NNZ.
+        let widths: Vec<i64> = (0..3000i64)
+            .map(|i| {
+                if i == 1000 {
+                    700_000
+                } else {
+                    (i * 37) % 1500 + 1
+                }
+            })
+            .collect();
+        let indptr = indptr_of(widths.iter().copied());
+        let bounds = plan_chunks(&indptr, 1);
+        let n_chunks = bounds.len() - 1;
+        for c in 0..n_chunks {
+            let (lo, hi) = (bounds[c], bounds[c + 1]);
+            let before_last_row = indptr[hi - 1] - indptr[lo];
+            assert!(before_last_row < CHUNK_MAX_NNZ, "chunk {c} overshoots");
+            if c + 1 < n_chunks {
+                assert!(
+                    indptr[hi] - indptr[lo] >= CHUNK_MAX_NNZ,
+                    "chunk {c} closed early"
+                );
+            }
+        }
+        assert!(bounds
+            .windows(2)
+            .any(|b| indptr[b[1]] - indptr[b[0]] > CHUNK_MAX_NNZ));
+    }
 }

@@ -10,6 +10,7 @@ except ImportError:
 from cellstream import errors  # noqa: F401  (namespace re-export)
 from cellstream.cell.reader import CellStore, GroupSpan
 from cellstream.errors import (
+    ArchiveChangedError,
     ArchiveExistsError,
     ArchiveLockedError,
     CellstreamError,
@@ -32,6 +33,7 @@ from cellstream.write import write_h5ad_narrow, write_sharded
 __all__ = [
     "__version__",
     "errors",
+    "ArchiveChangedError",
     "ArchiveExistsError",
     "ArchiveLockedError",
     "CellStore",

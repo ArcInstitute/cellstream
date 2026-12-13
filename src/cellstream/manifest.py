@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -72,13 +73,33 @@ def shard_filename(manifest: dict, shard_idx: int) -> str:
     return template.format(shard_idx)
 
 
+#: The manifest key of a cell archive's edit token (docs/format.md section 6.7, #354): a random
+#: string that every cell writer writes and every metadata edit replaces. An edit compares it with
+#: the token its caller read, to refuse an edit from a handle that read the archive before another
+#: handle edited it, or before it was written again.
+EDIT_TOKEN = "edit_token"
+
+
+def new_edit_token() -> str:
+    """A fresh edit token: ``uuid4().hex``, 32 lowercase hex characters. Its length never varies,
+    so drawing a new one never changes the length of the manifest that carries it."""
+    return uuid.uuid4().hex
+
+
+def encode_manifest(manifest: dict[str, Any]) -> bytes:
+    """``manifest.json``'s bytes as cellstream writes them: ``json.dumps(manifest, indent=2)``.
+    The one serialization of a manifest, shared by :func:`dump_manifest` and the metadata edit
+    that replaces a cell archive's edit token."""
+    return json.dumps(manifest, indent=2).encode("utf-8")
+
+
 def dump_manifest(path: str | Path, manifest: dict[str, Any]) -> None:
     """Atomic write: tmp + os.replace."""
     import os
 
     path = Path(path)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(manifest, indent=2))
+    tmp.write_bytes(encode_manifest(manifest))
     os.replace(tmp, path)
 
 

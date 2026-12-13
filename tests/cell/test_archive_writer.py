@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import signal
 import subprocess
 import sys
 import textwrap
@@ -14,7 +16,13 @@ import scipy.sparse as sp
 from cellstream.cell import CellArchiveWriter, open_cell
 from cellstream.cell import format as fmt
 from cellstream.cell.writer import _resolve_push_codec, write_cell_archive
-from cellstream.errors import ArchiveExistsError, LossyCastError, NonIntegerCountsError
+from cellstream.errors import (
+    ArchiveExistsError,
+    LossyCastError,
+    NonIntegerCountsError,
+    PackedArchiveError,
+)
+from cellstream.lock import acquire_write_lock
 
 from .conftest import assert_archives_equivalent, make_cell_adata
 from .test_zstd_writer import _float_adata
@@ -91,21 +99,6 @@ def test_writer_byte_identity_ungrouped(tmp_path):
         w.add_block(sp.csr_matrix(blk))
     w.finalize(obs=a.obs, var=a.var)
     assert_archives_equivalent(ref, got)
-
-
-def test_writer_finalize_bad_obs_count_cleans_tmpd(tmp_path):
-    a = make_cell_adata()
-    w = CellArchiveWriter(
-        tmp_path / "o.shad", n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16"
-    )
-    w.add_block(sp.csr_matrix(a.X[:100]))
-    tmpd = w._tmpd
-    assert tmpd.exists()
-    with pytest.raises(ValueError, match="rows"):
-        w.finalize(obs=a.obs, var=a.var)  # 240 obs rows vs 100 added
-    assert not tmpd.exists(), (
-        "finalize() must clean up its staging tmpd even on the count-mismatch error"
-    )
 
 
 def test_writer_byte_identity_grouped_presorted_identity_fastpath(tmp_path):
@@ -327,19 +320,64 @@ def test_writer_exists_guard(tmp_path):
         CellArchiveWriter(tmp_path / "o.shad", n_vars=5, codec="pfordelta", value_dtype="uint16")
 
 
-def test_writer_crash_leaves_no_shad(tmp_path):
-    out = tmp_path / "crash.shad"
+def test_finalize_refuses_an_output_that_appeared_after_init(tmp_path):
+    """An output created by someone else while the writer runs is not replaced: an identity
+    finalize raises ArchiveExistsError, as the constructor would have, removes its temp file and
+    releases the lock."""
+    a = make_cell_adata()
+    out = tmp_path / "o.shad"
+    w = CellArchiveWriter(
+        out, n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16", encode_block_rows=1
+    )
+    w.add_block(sp.csr_matrix(a.X))
+    out.write_bytes(b"foreign")
+    with pytest.raises(ArchiveExistsError):
+        w.finalize(obs=a.obs, var=a.var)
+    assert out.read_bytes() == b"foreign"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [out.name]
+    with acquire_write_lock(out.with_suffix(out.suffix + ".lock"), op="write"):
+        pass
+
+
+@pytest.mark.parametrize("staging", [False, True], ids=["inplace", "staging"])
+def test_writer_killed_mid_write_leaves_no_archive_and_an_unreadable_temp_file(tmp_path, staging):
+    """A writer killed after a flush publishes nothing. In place it leaves its packed temp file
+    beside ``out``, which no reader opens as an archive; a staging writer leaves nothing beside
+    ``out``. Allowed beside ``out`` either way: the lock file and an empty metadata directory."""
+    out = tmp_path / "out" / "crash.shad"
+    out.parent.mkdir()
+    tmp_dir = str(tmp_path / "scratch") if staging else None
     script = textwrap.dedent(f"""
-        import os, numpy as np, scipy.sparse as sp
+        import os, signal, numpy as np, scipy.sparse as sp
         from cellstream.cell import CellArchiveWriter
-        w = CellArchiveWriter({str(out)!r}, n_vars=10, codec="pfordelta", value_dtype="uint16")
-        blk = sp.random(50, 10, density=0.2, format="csr").astype(np.uint16)
-        w.add_block(blk)
-        os._exit(9)  # hard kill mid-write, before finalize
+        w = CellArchiveWriter({str(out)!r}, n_vars=10, codec="pfordelta", value_dtype="uint16",
+                              encode_block_rows=1, tmp_dir={tmp_dir!r})
+        blk = sp.random(50, 10, density=0.2, format="csr", random_state=0) * 50
+        w.add_block(blk.astype(np.uint16))
+        print("flushed", flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
     """)
-    subprocess.run([sys.executable, "-c", script], check=False)
-    assert not out.exists(), "a killed writer must not leave a .shad"
-    # a scratch temp dir may remain (cellstream_cellw_*) but never the archive itself
+    r = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert r.returncode == -signal.SIGKILL, r.stderr
+    assert r.stdout == "flushed\n"
+    assert not out.exists()
+    left = [
+        p
+        for p in out.parent.iterdir()
+        if not (
+            p.name == out.name + ".lock"
+            or (p.name.startswith("cellstream_cellw_") and not any(p.iterdir()))
+        )
+    ]
+    if staging:
+        assert left == []
+        return
+    [tmp] = left
+    assert fnmatch.fnmatch(tmp.name, out.name + ".*.tmp")
+    with pytest.raises(PackedArchiveError):
+        open_cell(tmp)
 
 
 def test_writer_accumulators_are_O_nobs_not_nnz(tmp_path):

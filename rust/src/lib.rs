@@ -7,6 +7,7 @@ pub mod cell;
 pub mod cell_zstd;
 pub mod decode;
 pub mod encode;
+pub mod frame_copy;
 pub mod narrow;
 pub mod pfor;
 mod profile;
@@ -976,6 +977,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_profile_dense_encode_block, m)?)?;
     m.add_function(wrap_pyfunction!(decode_v2_csr, m)?)?;
     m.add_function(wrap_pyfunction!(decode_v2_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(frame_copy::copy_frames, m)?)?;
     #[cfg(target_arch = "x86_64")]
     m.add_function(wrap_pyfunction!(pfor::_pfor_decode_words, m)?)?;
     #[cfg(target_arch = "x86_64")]

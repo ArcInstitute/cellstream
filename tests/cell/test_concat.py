@@ -262,21 +262,6 @@ def test_concat_same_nonempty_uns_succeeds(tmp_path):
     assert_archives_equivalent(ref, out)
 
 
-def test_concat_crash_leaves_no_shad(tmp_path, monkeypatch):
-    a = make_cell_adata()
-    parts = _write_slices(a, tmp_path, 2)
-    out = tmp_path / "out.shad"
-    import cellstream.cell.archive_writer as aw
-
-    def boom(*x, **k):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(aw, "_reorder_and_finalize", boom)
-    with pytest.raises(RuntimeError):
-        concat_cell_archives(parts, out)
-    assert not out.exists()
-
-
 def test_concat_sidecars_are_O_nobs_not_nnz(tmp_path):
     """Structural RAM proof for concat, symmetric with
     test_archive_writer.py::test_writer_accumulators_are_O_nobs_not_nnz.
@@ -378,3 +363,15 @@ def test_concat_different_dataframe_uns_raises(tmp_path):
     write_cell_archive(a2, p2, group_by=None)
     with pytest.raises(ValueError, match="uns"):
         concat_cell_archives([p1, p2], tmp_path / "out.shad")
+
+
+def test_concat_of_a_part_passed_as_a_closed_store_equals_passing_its_path(tmp_path):
+    a = make_cell_adata()
+    parts = _write_slices(a, tmp_path, 2)
+    by_path = tmp_path / "by_path.shad"
+    concat_cell_archives(parts, by_path)
+    closed = open_cell(parts[0])
+    closed.close()
+    by_store = tmp_path / "by_store.shad"
+    concat_cell_archives([closed, parts[1]], by_store)
+    assert_archives_equivalent(by_store, by_path)

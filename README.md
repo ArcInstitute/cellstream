@@ -276,7 +276,8 @@ for span in store.group_spans():
 The spans are exact by construction. Deriving them from `obs[group_by].value_counts()` instead
 **diverges**, because the writer stringifies labels: every missing value (`None` / `NaN` / `NaT` /
 `pd.NA`) becomes the single group `'nan'` regardless of the column's dtype, archives written by
-older versions keep whatever their writer produced (`'None'` / `'<NA>'`), and unused categorical
+older versions keep whatever their writer produced (`'None'` / `'<NA>'`, or on pandas 3 `'1.0'`
+for an integer categorical that held a missing value), and unused categorical
 categories never reach the archive. Two distinct `obs` values that are equal once stringified **can**
 yield several records sharing one label, whenever the raw sort order separates their runs — which is
 why this returns a list. `read_group(label)` is the convenience form and requires the label to be
@@ -320,6 +321,7 @@ carrying a large dense pairwise annotation is still materialized while those che
 | Knob | Default | Effect |
 |---|---|---|
 | `payload_checksum` | `False` | Store a per-payload checksum. `store.verify_payload()` then re-reads and verifies every frame. Off by default because it costs roughly 21% of write time. ⚠️ Check `store.has_payload_checksum` first: with no stored checksum, `verify_payload()` returns `True` **vacuously** — there is nothing to verify. |
+| `member_sha256` | `False` | Keyword of `concat_cell_archives` and `CellArchiveWriter.finalize`. When `True`, the call returns `{member name: sha256 hex}` for every member of the packed file, hashed as the bytes are written. One exception: when a `CellArchiveWriter` writes in place (`tmp_dir` unset or the output's own directory) and keeps the input order, `finalize` copies no frames, so the payload digest comes from reading the frames back, after each flush when `payload_checksum=True`, else once in `finalize`. |
 | `require_unique_indices` | `True` | Reject a duplicate `(cell, gene)` entry rather than writing a frame that decodes to something else. Column indices are **sorted** first, so unsorted input is accepted — this catches duplicates, not disorder — and a clean archive is marked canonical so the reader can skip scipy's O(nnz) validation. |
 
 Narrowing casts fail loud with `LossyCastError` unless `allow_lossy=True`. Every
@@ -383,7 +385,12 @@ path.
 
 `cellstream.cell.write_cell_archive()` is the same writer without the layout dispatch.
 
-### Reading — `cellstream.open(path)` → `CellStore`
+### Reading — `cellstream.open(path, exclusive=False)` → `CellStore`
+
+`exclusive=True` takes the archive's write lock at open and holds it until `close()`: every other
+writer — another exclusive store, an edit through another store, a write to the same path — then
+fails at once with `ArchiveLockedError`, while readers are not blocked. The store's own edits run
+under that lock, and refuse `unsafe_no_lock=True`.
 
 | Method | Returns | Notes |
 |--------|---------|-------|
@@ -393,12 +400,13 @@ path.
 | `.read_group_adata(label, n_threads=1)` | `AnnData` | The same, with annotations. |
 | `.read_reference(n_threads=1)` | `csr_matrix` \| `None` | *(grouped)* the reference block. |
 | `.group_labels()` / `.group_spans()` / `.reference_row_count()` | — | Group layout, readable before any read. `.is_grouped` is a **property**. |
-| `.to_anndata(backed=True)` | `AnnDataView` | Lazy, AnnData-*like* view (`cellstream.cell.AnnDataView`, not an `anndata.AnnData`): `X` decodes on indexing. `backed=False` raises — use `read_h5ad(path)` for a materialized object. |
+| `.to_anndata(backed=True)` | `AnnDataView` | Lazy, AnnData-*like* view (`cellstream.cell.AnnDataView`, not an `anndata.AnnData`): `X` decodes on indexing, and reports `shape` / `ndim` / `dtype` / `nnz` / `size` / `getnnz()` as a `csr_matrix` would, without decoding — `dtype` is what `X[rows]` returns, and `getnnz(axis=0)` raises, since counting per column would decode every row. `backed=False` raises — use `read_h5ad(path)` for a materialized object. |
 | `.obs` / `.var` / `.uns` / `.obsm` / `.varm` / `.obsp` / `.varp` | — | Annotations, without decoding `X`. |
-| `.update_obs(new_obs)` / `.update_var(new_var)` | `None` | Replace `obs` / `var` in the archive, in place. The index must match — rows and features are not reordered — and on a grouped archive `obs` must keep the `group_by` column's labels, since `groups.json` is not rebuilt. Rewrites only the metadata, never `X`, and refreshes this store; any other handle opened before the edit must be reopened. |
+| `.update_obs(new_obs)` / `.update_var(new_var)` | `None` | Replace `obs` / `var` in the archive, in place. The index must match — rows and features are not reordered — and on a grouped archive `obs` must keep the `group_by` column's labels, since `groups.json` is not rebuilt. Rewrites only the metadata, never `X`, and refreshes this store. If the archive changed since this store read it — another handle edited it, or it was written again — the edit raises `ArchiveChangedError` and changes nothing: reopen and redo it. Other handles opened before the edit must be reopened to see it. |
+| `.update_header(obs=, var=, uns=, obsm=, varm=, obsp=, varp=, update_all=False)` | `None` | Replace any of those fields in place, by the same rules; a field not given is kept as stored, and a given one replaces its slot whole — `obsm={**store.obsm, "X_umap": u}` adds a key. **`obsm` / `obsp` rows must be in the store's row order** (`store.obs.index`): on a grouped archive that is group order, not the order of the AnnData that was written. A DataFrame is checked by its labels; a plain array in the wrong order is stored on the wrong cells without an error. `update_all=True` keeps edits made in place to `store.obs`, `store.uns`, …: it writes back every field this store has loaded, edited or not. Like every edit, it raises `ArchiveChangedError` instead if another handle edited the archive after this store read it. |
 | `.shape` | — | `(n_obs, n_vars)`. (`.n_rows` is a `GroupSpan` property, not a store one.) |
 | `.has_payload_checksum` (**property**) / `.verify_payload()` | `bool` | See [Integrity](#integrity). |
-| `.close()` | `None` | Release the mmap and the file handle. |
+| `.close()` | `None` | Release the mmap and the file handle, and an exclusive store's write lock. A store is also a context manager: `with cellstream.open(path) as store:` closes it. |
 
 Top-level helpers: `read_h5ad(path)`, `read_obs(path)`, `read_var(path)` — all auto-detect the
 container.
@@ -496,6 +504,11 @@ Both are self-describing: a per-cell archive names its codec and schema version 
 `manifest.json`, archive-wide, and a reader that does not recognize either one **raises** instead
 of guessing. So an incompatible future change would take a new codec name or schema version and
 leave existing archives readable.
+
+Writers are a separate matter. 0.12.0 changed the write lock — its holder now deletes its lock
+file on release — and added an edit token that `CellStore`'s metadata edits check.
+Neither protects an archive that a 0.11.0 or earlier process also writes or edits, so upgrade
+every writer of an archive together; 0.11.0 still reads what 0.12.0 writes.
 
 ---
 

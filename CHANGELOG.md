@@ -4,6 +4,250 @@ All notable changes to **cellstream** are documented here. The format is based o
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] — 2026-12-12
+
+**Upgrade every writer of an archive together.** Two changes in this release protect an archive
+only when every process that writes or edits it runs 0.12.0 or later: the write lock now deletes
+its lock file on release (see Fixed), and `CellStore`'s metadata edits check an edit token stored
+in the archive (see Added). cellstream 0.11.0 and earlier neither delete the lock file nor check
+it, so an old writer and a new one can hold the lock at the same time; and they carry
+`manifest.json` over byte-for-byte when they edit, so their edits keep the token, and a newer
+store that read the archive before such an edit does not see it. The rule is for writers: 0.11.0
+still reads the archives this release writes.
+
+### Added
+
+- **A metadata edit no longer silently undoes another handle's edit: the edit token and
+  `ArchiveChangedError`**. Every cell writer -- `write_cell_archive` (and
+  `write_sharded(layout="cell")`), `CellArchiveWriter` and `concat_cell_archives` -- stores a
+  random `edit_token` in `manifest.json`, and every metadata edit replaces it. A `CellStore` holds
+  the token it read when it opened, then the one its own last edit wrote, and its `update_obs`,
+  `update_var` and `update_header` compare it with the archive's, under the edit's lock and before
+  writing anything. If another handle edited the archive since the store read it, or the archive
+  was written again at the same path, the edit raises the new `cellstream.ArchiveChangedError`,
+  and nothing is written, the store included: reopen the archive and redo the edit. Before, the
+  last edit won: store A read `var`, store B added a `var` column, and A's
+  `update_header(update_all=True)`, an edit of `uns`, wrote A's copy of `var` back over B's column
+  without an error. An archive written before the token existed has none, which compares like any
+  token, so the first edit writes one. `update_obs_packed`, `update_var_packed` and
+  `update_header_packed` take the token as `expected_token=` and return the new one; without it
+  they compare nothing, as before. A shard-layout archive's edits keep no token and are
+  unchanged. docs/format.md section 6.7 specifies the key. Edits through one store run one at a
+  time: an edit started from another thread while one runs fails at once with
+  `ArchiveLockedError`, since the two would share the store's token. Reads are not synchronized
+  with edits, though: do not read through a store while another thread edits through it, or the
+  store can cache a field as it was before the edit, and a later `update_header(update_all=True)`
+  would write that copy back. Not yet closed: on a network filesystem whose path lookups can keep
+  returning a file for a while after another host replaced it -- about 1 s on WekaFS -- an edit
+  made in that time after another host wrote the archive again can read the replaced archive,
+  pass the check, and rewrite the new one. **Upgrade every writer of an archive together:**
+  cellstream 0.11.0 and earlier carry `manifest.json` over byte-for-byte when they edit, so their
+  edits keep the token, and a newer store cannot see them -- the same rule as for the lock file
+  below, which changes in the same release.
+- **`cellstream.open(path, exclusive=True)`** takes the archive's write lock at open, before
+  reading anything, and the store holds it until `close()`. Every other writer then fails at once
+  with `ArchiveLockedError` -- another exclusive store, an edit through another store, a write to
+  the same path, a `CellArchiveWriter` -- and so does the open itself if another writer holds the
+  lock; readers are not blocked. The store's own edits run under the lock it holds, and refuse
+  `unsafe_no_lock=True` with `ValueError`; once it is closed it edits no more. `close()` releases
+  the lock even when the payload mmap cannot be closed (`BufferError`, while a view of it is
+  alive), so a lingering view does not keep other writers out. A `fork()`ed child cannot edit
+  through a store it inherited, and closing or dropping that copy does not release the parent's
+  lock: only the process that takes a write lock releases it, for every lock holder.
+- **`CellStore` is a context manager**: `with cellstream.open(path) as store:` closes the store at
+  the end of the block, and releases an exclusive store's lock. If the block raises and `close()`
+  then fails with `BufferError`, the block's own error is the one raised.
+- **`CellStore.obs_names` / `var_names`, and `AnnDataView.obs_names`** (Tiffany Chu) -- anndata's
+  names for `obs.index` and `var.index`. `obs_names` reads obs.parquet's index alone -- through the
+  reader
+  `obs` uses, without loading `obs` or reading any of its columns -- so it is `store.obs.index`
+  exactly, dtype and name included. (On pyarrow before 26 an index kept only as pandas metadata,
+  which no cellstream writer stores, is read with the columns; read alone it came back empty
+  there.) These are obs.parquet's labels, as read back from it: a `CellArchiveWriter` archive
+  finalized from a default integer index returns an `int64` index, while `cellstream.read_h5ad`
+  names the same cells `'0'`, `'1'`, ... `var_names` loads `var`, as `store.var` does.
+- **`member_sha256` on `concat_cell_archives` and `CellArchiveWriter.finalize`** (Joseph Min).
+  With `member_sha256=True` both return `{member name: sha256 hex}` for every member of the packed
+  file, in footer order, computed from the bytes as they are written (`manifest.json` as stored,
+  with its `created_at`). The default, False, returns None and adds no hashing. For an in-place
+  `CellArchiveWriter` whose `finalize` copies no frames, the payload digest comes from the
+  flushes when `payload_checksum=True`; with `member_sha256=True` and `payload_checksum=False`,
+  `finalize` reads the payload once to hash it. Pass `payload_checksum=True` to avoid that read.
+- **`CellStore.update_header(...)` / `update_header_packed`** (Tiffany Chu) -- replace any of
+  `obs`, `var`, `uns`, `obsm`, `varm`, `obsp` and `varp` in place, through the tail-only rewrite
+  `update_obs` /
+  `update_var` use: `X` is not touched, and an edit that leaves `obs` alone carries `obs.parquet`
+  over byte-for-byte. A given field replaces its slot whole; one not given is kept as stored.
+  `obs` / `var` keep their index and `group_by` rules, and AnnData's alignment check refuses a
+  misshapen `obsm` / `varm` / `obsp` / `varp` before anything is written. **`obsm` / `obsp` rows
+  must be in the store's row order** -- on a grouped archive that is group order, not the order of
+  the AnnData that was written -- since a plain array carries no labels: one in the wrong order is
+  stored on the wrong cells without an error. A DataFrame is checked by its labels -- its index,
+  and an `obsp` / `varp` frame's columns, which AnnData drops unchecked -- and one labelled by
+  `store.obs.index` is accepted where `header.h5ad` names the cells differently.
+  `update_all=True` writes back the fields the store has loaded (read through `store.obs`,
+  `store.uns`, ...), which is how edits made in place to those objects are kept. A field never
+  read is kept as stored -- so an archive written by 0.11.0 or earlier does not lose
+  `header.h5ad`'s non-string categoricals to `obs.parquet`'s plain values when only `uns` changed
+  -- but a loaded field is written back whether or not it was edited. If another handle edited
+  the archive since the store read it, the edit raises `ArchiveChangedError` instead (the edit
+  token, above). With nothing to write, the archive is not touched. The lock file and the
+  multi-matrix refusal name `update_header`.
+- **`AnnDataView.X` reports `shape`, `ndim`, `dtype`, `nnz`, `size` and `getnnz()`** (Tiffany
+  Chu), as a `csr_matrix` does, from the store's metadata and without decoding a row. `dtype` is the
+  numpy
+  dtype `X[rows]` returns -- float64 for a float64 archive, float32 otherwise -- not the on-disk
+  width. `getnnz` takes scipy's axes, negative ones included; per column (`axis=0`) it raises
+  `NotImplementedError`, since a cell's column indices exist only inside its encoded frame and
+  counting them would decode the whole matrix.
+
+### Changed
+
+- **The Rust cell encoder writes the payload once** (Joseph Min). `encode_cells` and
+  `encode_cells_block` no longer stage one `<payload>.partN` file per worker and re-read them into
+  the payload. Worker
+  threads encode chunks of rows in memory, and the calling thread appends the chunks to the
+  payload in row order, so each encoded byte is written once and never re-read. The output is
+  unchanged: payload bytes, offsets, `frame_lens`, `max_value` and the payload checksum match the
+  previous encoder at every thread count. Extra memory is bounded by `2 * n_threads` chunks of
+  about 512 Ki stored values each (one wider row may exceed that), independent of the row count
+  and the block size. A rejected encode now truncates the payload back to its length before the
+  call (create mode leaves it empty) and leaves no scratch files. On a 2.4 GiB pfordelta payload
+  on a shared filesystem with 16 threads, the encode of the blocks took 4.5 to 6.1 s instead of
+  44 to 46 s, and the encoder no longer reads any byte back.
+- **`concat_cell_archives` and `CellArchiveWriter.finalize` write the packed file in one pass**
+  (Joseph Min). `concat_cell_archives` copies frames in storage order straight from the parts into
+  the packed
+  temp file beside the output: each part's payload byte is read once and written once, with no
+  staging copy of the payload and no `x_payload` temp file; its `tmp_dir` now holds only the
+  metadata members (`header.h5ad`, `obs.parquet`, `groups.json`, `manifest.json`), never payload
+  data. A killed `concat_cell_archives` therefore leaves its temp file
+  `<out>.<pid>.<uuid4 hex>.tmp`, holding up to the whole payload, beside the output; before, the
+  payload sat in a staging directory in `tmp_dir` until the final pack copied it beside the
+  output. When `CellArchiveWriter.finalize` copies frames (see the next entry), it copies them
+  into the packed temp file once, in storage order, instead of first writing a reordered
+  `x_payload` file. `payload_sha256` is computed during the copy instead of by re-reading the
+  payload. The one-pass copy changes no byte of the archive apart from `manifest.json`'s
+  `created_at` and `edit_token`, which are generated afresh for each write. The copy runs in a
+  Rust kernel, with a pure-Python twin under `CELLSTREAM_DISABLE_RUST=1`. The Rust kernel
+  reads with 32 threads and computes sha256 on its own thread. `concat_cell_archives` wall times
+  on node-local SSD RAID0 (8 parts, 53 GiB, 12.8 M cells, page cache evicted, median of 2 runs):
+  labels random per cell 82 s, before 221 s; labels sorted inside each part 75 s, before 195 s.
+  `member_sha256=True` adds 3-5% (medians). On a shared NFS 4.1 filesystem, same parts, labels
+  random per cell (median of 2 runs): 1510.6 s, before 8102.8 s. The thread count was tuned on
+  node-local SSDs and used unchanged on NFS; WekaFS was not measured.
+- **`CellArchiveWriter` writes the payload in place in the packed file** (Joseph Min). With
+  `tmp_dir=None` (the default) or `tmp_dir` set to the output's own directory, the constructor
+  creates the packed temp
+  file `<out>.<pid>.<uuid4 hex>.tmp` beside the output and `add_block` appends the encoded frames to
+  it; `tmp_dir` then holds only the metadata members `finalize` writes. When the storage order is
+  the input order (no `group_by`, or rows that already follow the grouping), `finalize` encodes
+  the rows still buffered, like any flush, and copies none of the frames already written; it reads
+  the whole payload back only to hash it (`member_sha256=True` without `payload_checksum`, above).
+  It then appends `x_offsets`, `x_indptr`, the metadata members, the footer and the trailer,
+  fsyncs, and renames the file onto the output. A reordering `finalize` copies the frames once
+  into a fresh temp file and removes the first one, so it needs two payload-sized files beside the
+  output at its peak. The temp file has no trailer until `finalize`, so no reader opens it as an
+  archive. A writer that crashes, is killed, or is dropped without `finalize` or `abort` leaves it
+  beside the output with every frame written so far, together with its `cellstream_cellw_*`
+  metadata directory, which stays empty until `finalize` writes into it; before, the frames sat
+  in a staging directory in `tmp_dir` until `finalize`. A writer that cannot remove the temp file
+  names it in a warning. Any other `tmp_dir` keeps the previous behavior: frames are staged there
+  and `finalize` copies them once. That keeps large scratch, and the leftovers of a writer that
+  dies before `finalize`, out of the output directory, at the cost of the copy; a writer that dies
+  during `finalize` leaves its packed temp file beside the output in either mode. In place,
+  `payload_checksum=True` makes each flush read back and hash the frames it appended, and a
+  reordering `finalize` hashes them again during its copy. Writing in place changes no byte of the
+  archive apart from `manifest.json`'s `created_at` and `edit_token`, which are generated afresh
+  for each write. Measured on a 10 GiB float32/zstd write with no `group_by`, Rust
+  engine, on node-local disk (median of 3): `finalize` went from 13.5 s, 10.1 GiB read and 10.2 GiB
+  written to 1.2 s, 0.07 GiB read and 0.14 GiB written (offsets, indptr and metadata members); the
+  whole write went from 43.6 s to 31.3 s and from 30.2 GiB to 20.2 GiB written. With
+  `payload_checksum=True` (one run), `finalize` went from 20.1 s to 1.3 s and the whole write from
+  51.3 s to 42.2 s.
+
+### Fixed
+
+- **`update_obs` compares the new index exactly, and each stored copy of `obs` keeps its own cell
+  names** (Tiffany Chu). The check that a new `obs` keeps the stored rows in order compared the
+  indexes with
+  pandas' `Index.equals`, which takes an `int64` index beside a `float64` one as `float64`. A
+  float index whose values equal a push archive's integer ids therefore passed and was written as
+  given, renaming every cell -- `'0'` became `'0.0'` in `header.h5ad`, and obs.parquet's index
+  became `float64` -- and from `2**53`, where `float64` cannot hold every integer, a swap of two
+  rows whose ids round to one float passed too, storing their `obs` on each other's `X` rows. The
+  indexes are now compared label by label, exactly. (A `MultiIndex` is still compared as
+  `Index.equals` compares it, but no cellstream writer can store a `MultiIndex` obs, since anndata
+  cannot write one.) An accepted `obs` is stored under the archive's own names, in each copy --
+  `header.h5ad` keeps its names and obs.parquet its index -- whichever of the two the new index
+  matched. Relabelling both copies with the matched one wrote one copy's names into the other: an
+  `obs` carrying only `header.h5ad`'s string names, such as `cellstream.read_h5ad(p).obs` on a push
+  archive, rewrote that archive's `int64` obs.parquet index as strings. An archive whose two copies
+  hold different numbers of cells is refused before the edit writes any new metadata. This is
+  `update_obs_packed`, and so `CellStore.update_obs`, `update_header(obs=...)` and
+  `ShardedArchive.update_obs`.
+- **A write no longer leaves its lock file behind** (ArcInstitute/cellstream#2, reported by
+  @sullivanj91; fixed by @goktugozkanmd in ArcInstitute/cellstream#4). Every write, metadata edit
+  and footer recovery left its `flock` sidecar -- `<archive>.lock`, or `.cellstream.lock` inside a
+  directory archive -- so an output directory gathered one per write, each to be removed before the
+  directory was published. The holder now deletes the sidecar when it releases the lock, while still
+  holding the `flock` and only if the path still names its own file, and every acquirer checks, once
+  its `flock` succeeds, that the file it locked still has a link and is still the file at the path,
+  retrying otherwise. The link count is asked of the descriptor because across hosts of a network
+  filesystem a path lookup can return a deleted file for about 1 s (WekaFS), long enough for a path
+  check alone to let two writers hold the lock: 7 times in about 6,300 acquisitions, 4 writers on
+  each of two hosts. Retries pause, 1 ms doubling to 100 ms, for up to 5 s. After deleting the
+  sidecar the holder also writes `released` into it, and an acquirer that reads that through its
+  descriptor retries too, as it does on `ESTALE`: an NFS client renames a file it has open instead
+  of deleting it (`.nfsXXXX`), so there the link count does not show the release; a holder that
+  cannot write the marker keeps the deleted file locked until it exits. docs/format.md section 2.4
+  specifies the protocol. A process that is killed still leaves its sidecar, which the next writer
+  reuses. **Upgrade every writer of an archive together:** cellstream 0.11.0 and earlier neither
+  delete the sidecar nor check it, so an old writer that opened it just before a new writer deleted
+  it locks the deleted file and writes beside the next new writer -- 12 times in about 204,000
+  acquisitions with 4 old and 4 new writers on one host, never with all old or all new. With all
+  new: none in about 65,200 acquisitions over five runs, 4 writers on each of two hosts. Not tested
+  on NFS.
+- **A staging directory that cannot be removed is named in a warning, and no longer replaces
+  the write's outcome** (ArcInstitute/cellstream#2, reported by @sullivanj91; fixed by
+  @goktugozkanmd in ArcInstitute/cellstream#4). `write_cell_archive` staged in a
+  `TemporaryDirectory`, whose cleanup raises when the removal fails -- on NFS, while a file in
+  it is still open -- so a write that had published its archive raised `OSError`, and a write
+  that failed lost its own exception to the cleanup's. `CellArchiveWriter` and
+  `concat_cell_archives` dropped a failed removal silently. All three now warn, naming the
+  leftover directory, saying whether the archive was written, and pointing at the user's line
+  (through `write_sharded` too). A killed process still leaves its staging directory; by default
+  that is in the output directory, and `tmp_dir=` stages elsewhere.
+- **`obs.parquet` keeps integer, float and boolean categoricals**. pyarrow keeps a pandas
+  Categorical through parquet when its categories are strings or bytes, not otherwise, so such a
+  column read back -- through `CellStore.obs`, `ShardedArchive.obs` and everything built on them
+  -- as `int64`, `float64` (an integer column holding a missing value: `1` became `1.0`, and
+  `2**53 + 1` became `2**53`) or `object`, disagreeing with `header.h5ad` and `groups.json`. On
+  pandas 2 as well as 3 that made `concat_cell_archives`, which reads each part's obs from
+  obs.parquet, regroup integer groups as `'0.0'` / `'1.0'` and store `float64` in both copies, and
+  made `update_obs(store.obs)` refuse an archive whose integer categories collide as `float64`.
+  `write_obs_parquet` now records each such column's categories in the parquet footer, under
+  `cellstream.categoricals` (docs/format.md section 7), and every reader rebuilds the categorical
+  exactly; a malformed or inconsistent record raises `IncompatibleSchemaError`. The record is
+  capped at 16 MiB, since pyarrow will not read a footer string past 100 MB: a column that would
+  pass the cap is left out with a warning and reads back as plain values. An obs without such a
+  column is written byte-for-byte as before. Archives written earlier carry no record and read as
+  they always have. `concat_cell_archives` now also unions such a column's categories when the
+  parts' differ -- as parts subset from one AnnData usually do, since anndata drops unused
+  categories -- so it stays a categorical. pandas would make plain values of it: `float64` for
+  integers with a missing value, regrouped as `'0.0'`; and, beside a part holding only missing
+  values, booleans where every missing value became `True`. Ordered categories that differ,
+  categories of different dtypes, and a part holding the column otherwise still concatenate as
+  plain values, as before.
+- **A categorical `group_by` column is labelled alike on pandas 2 and 3**. Group labels came from
+  `.astype(str)`, which pandas 3 computes for a Categorical through `np.asarray`: an integer
+  categorical holding a missing value named its groups `'0.0'` / `'1.0'` where pandas 2 names them
+  `'0'` / `'1'`, and two integer categories that collide as `float64` (`2**53` and `2**53 + 1`)
+  were written as ONE group. A categorical is now labelled by its categories, each stringified
+  once -- what pandas 2's `.astype(str)` already does -- so no pandas-2 label changes and pandas 3
+  writes the same ones. **Compatibility:** an archive written on pandas 3 by an earlier version
+  keeps its `'0.0'`-style labels, and `read_group` takes those labels there.
+
 ## [0.11.0] — 2026-10-22
 
 ### Added
@@ -383,6 +627,7 @@ placeholder was uploaded to PyPI in July 2026 to reserve the name and contains n
   (`mudata`) reads belong to that layout, not to the per-cell store.
 - **`.layers` and `.raw` are not stored** by the per-cell layout.
 
+[0.12.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.12.0
 [0.11.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.11.0
 [0.10.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.10.0
 [0.9.2]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.9.2

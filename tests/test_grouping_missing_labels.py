@@ -20,39 +20,55 @@ def test_sentinel_is_nan():
 
 
 @pytest.mark.parametrize(
-    "col",
+    "col,want",
     [
-        pytest.param(pd.Series(["a", "b", "c"], dtype=object), id="object-str"),
-        pytest.param(pd.Series(pd.array(["a", "b", "c"], dtype="string")), id="nullable-string"),
-        pytest.param(pd.Series(pd.Categorical(["a", "b", "c"])), id="categorical"),
-        pytest.param(pd.Series(pd.Categorical([3, 1, 2])), id="categorical-int"),
-        pytest.param(pd.Series([1.0, 2.5, 3.0]), id="float"),
-        pytest.param(pd.Series([1, 2, 3]), id="int"),
-        pytest.param(pd.Series([True, False, True]), id="bool"),
+        pytest.param(pd.Series(["a", "b", "c"], dtype=object), ["a", "b", "c"], id="object-str"),
+        pytest.param(
+            pd.Series(pd.array(["a", "b", "c"], dtype="string")),
+            ["a", "b", "c"],
+            id="nullable-string",
+        ),
+        pytest.param(pd.Series(pd.Categorical(["a", "b", "c"])), ["a", "b", "c"], id="categorical"),
+        pytest.param(pd.Series(pd.Categorical([3, 1, 2])), ["3", "1", "2"], id="categorical-int"),
+        pytest.param(pd.Series([1.0, 2.5, 3.0]), ["1.0", "2.5", "3.0"], id="float"),
+        pytest.param(pd.Series([1, 2, 3]), ["1", "2", "3"], id="int"),
+        pytest.param(pd.Series([True, False, True]), ["True", "False", "True"], id="bool"),
         # The three that caught the .astype(object) round-trip: it renders a datetime as
         # '2020-01-01 00:00:00' where .astype(str) gives '2020-01-01'. Grouping on a date
         # column is ordinary, so that would rename real groups in real archives.
-        pytest.param(pd.Series(pd.to_datetime(["2020-01-01", "2020-01-02"])), id="datetime"),
+        pytest.param(
+            pd.Series(pd.to_datetime(["2020-01-01", "2020-01-02"])),
+            ["2020-01-01", "2020-01-02"],
+            id="datetime",
+        ),
         # And this one caught `.values`, which strips the timezone.
         pytest.param(
             pd.Series(pd.to_datetime(["2020-01-01 00:00:00-08:00", "2020-01-02 00:00:00-08:00"])),
+            ["2020-01-01 00:00:00-08:00", "2020-01-02 00:00:00-08:00"],
             id="datetime-tz",
         ),
-        pytest.param(pd.Series(pd.to_timedelta([1, 2], unit="D")), id="timedelta"),
+        pytest.param(
+            pd.Series(pd.to_timedelta([1, 2], unit="D")), ["1 days", "2 days"], id="timedelta"
+        ),
+        # pandas 3's .astype(str) names this one '2020-01-01 00:00:00' (#344).
         pytest.param(
             pd.Series(pd.Categorical(pd.to_datetime(["2020-01-01", "2020-01-02"]))),
+            ["2020-01-01", "2020-01-02"],
             id="categorical-datetime",
         ),
     ],
 )
-def test_non_missing_labels_are_byte_identical_to_astype_str(col):
+def test_non_missing_labels_are_byte_identical_to_pandas_2_astype_str(col, want):
     """The whole change must be invisible when nothing is missing.
 
-    A divergence here renames groups in ordinary archives -- a format change, not a fix.
+    A divergence here renames groups in ordinary archives -- a format change, not a fix. The names
+    are pandas 2's ``.astype(str)``, written out rather than computed: on pandas 3 ``.astype(str)``
+    names a Categorical's groups differently (#344), so on pandas 3 it is no oracle.
     """
     got = stringify_group_labels(col)
-    want = col.astype(str).to_numpy()
-    assert list(got) == list(want), f"{list(got)} != {list(want)}"
+    assert list(got) == want, f"{list(got)} != {want}"
+    if pd.__version__.startswith("2."):
+        assert list(col.astype(str).to_numpy()) == want  # where the names come from
 
 
 def test_nat_is_a_missing_value_not_the_string_NaT():
