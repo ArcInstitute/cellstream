@@ -247,6 +247,18 @@ def test_v2_selector_float_array_raises(tmp_path):
         sh[np.array([1.9, 2.1])].to_anndata(n_workers=1)
 
 
+@pytest.mark.parametrize(
+    "key", [np.timedelta64(1, "ns"), np.array([1, 2], dtype="timedelta64[ns]")]
+)
+def test_v2_selector_timedelta_raises(tmp_path, key):
+    from cellstream import ShardedArchive
+
+    v2 = _write_v2(tmp_path, _make_small_adata(n_obs=100, n_vars=50))
+    sh = ShardedArchive(v2)
+    with pytest.raises(TypeError, match="integer dtype"):
+        sh[key].to_anndata(n_workers=1)
+
+
 def test_v2_selector_scalar_bool_raises(tmp_path):
     """archive[True] must NOT be read as integer row 1 (bool is an int subclass)."""
     adata = _make_small_adata(n_obs=100, n_vars=50)

@@ -152,7 +152,8 @@ def _normalize_row_ids(row_ids, n_obs):
     if row_ids.ndim != 1:
         raise ValueError(f"row_ids must be 1-dimensional, got {row_ids.ndim}D")
     if row_ids.size:
-        if not np.issubdtype(row_ids.dtype, np.integer):
+        # NumPy counts timedelta64 as an integer subtype, even for durations in ns.
+        if row_ids.dtype.kind not in "iu":
             raise TypeError(f"row_ids must have an integer dtype, got {row_ids.dtype}")
         if row_ids.dtype.kind == "u":
             if int(row_ids.max()) >= n_obs:
