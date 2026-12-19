@@ -15,6 +15,7 @@ import anndata as ad
 
 from cellstream import grouping, shard_io
 from cellstream.errors import LEGACY_V1_REMEDY
+from cellstream.manifest import check_header_option
 from cellstream.matrices import real_layer_names
 
 ADataOrPath = ad.AnnData | str | Path
@@ -83,6 +84,7 @@ def write_sharded(
     allow_lossy: bool = False,
     block_size: int | None = None,
     tmp_dir: str | Path | None = None,
+    header: str | None = None,
 ) -> None:
     """Write an AnnData (or source h5ad path) as one packed ``.shad`` archive.
 
@@ -114,6 +116,14 @@ def write_sharded(
         Anything other than ``'v2'`` raises ``ValueError``: the legacy ``'v1'``
         h5ad-shard writer was removed in #154, having raised
         ``PackedOnlyError`` since v0.5.
+    header
+        ``None`` (default) selects ``"no_obs"`` for ``layout="cell"`` and ``"full"``
+        for ``layout="shard"``. For ``layout="cell"``,
+        ``"full"`` keeps obs in ``header.h5ad``; ``"no_obs"`` stores no obs columns,
+        a compressed integer placeholder index (cell names when obsm holds a DataFrame),
+        and empty CSR X. Cell metadata remains in ``obs.parquet`` and the mode is recorded
+        in ``manifest.json``. ``layout="shard"`` accepts only ``None`` or ``"full"``
+        and does not record a header mode in its manifest.
     n_shards
         Number of shards. Default ``None`` → byte-driven count
         (``target_shard_bytes`` controls the split).  Explicit integer
@@ -211,11 +221,11 @@ def write_sharded(
         whereas ``/tmp`` typically cannot hold even one payload. A *grouped* streaming write
         stages ~2× the payload here (the frame reorder); ungrouped stages 1×.
     """
+    if header is not None:
+        check_header_option(header)
     if layout not in ("shard", "cell"):
         raise ValueError(f"layout must be 'shard' or 'cell'; got {layout!r}.")
     if layout == "cell":
-        import warnings as _warnings
-
         from cellstream.cell.writer import write_cell_archive
 
         _bad = [
@@ -237,12 +247,6 @@ def write_sharded(
                 f"layout='cell' is a flat single-file store and does not accept "
                 f"shard-mode parameters: {_bad}. Cell archives are always packed .shad."
             )
-        _warnings.warn(
-            "layout='cell' is an experimental flat per-cell format (schema_version 5 for "
-            "pfordelta, 6 for zstd). The on-disk layout may change in a future release.",
-            UserWarning,
-            stacklevel=2,
-        )
         write_cell_archive(
             adata,
             out_dir,
@@ -264,8 +268,14 @@ def write_sharded(
             unsafe_no_lock=unsafe_no_lock,
             block_size=block_size,
             tmp_dir=tmp_dir,
+            header="no_obs" if header is None else header,
         )
         return
+
+    if header == "no_obs":
+        raise ValueError(
+            "header='no_obs' applies to layout='cell' only; layout='shard' reads obs from its header"
+        )
 
     # payload_checksum / require_unique_indices are cell-only (layout='cell'); reject them for a
     # shard write, where they would otherwise be silently ignored (mirror the cell-branch _bad gate).

@@ -304,6 +304,9 @@ with CellArchiveWriter(
 concat_cell_archives(["a.csad", "b.csad"], "ab.csad", annotations="preserve")
 ```
 
+Both take `header="no_obs"` by default; pass `header="full"` to keep obs columns and cell
+names in `header.h5ad` as well as `obs.parquet`.
+
 `X`, `obs`, `var` and `uns` are **always** merged. `annotations` controls only the four
 annotation matrices: `"preserve"` (the default) carries `obsm` row-concatenated, `obsp` assembled
 **block-diagonal** (per-part graphs have no cross-part edges), and `varm`/`varp` inherited from
@@ -337,8 +340,8 @@ A per-cell archive is a single offset-indexed container bundling:
 | Member | Contents |
 |--------|----------|
 | `manifest.json` | Schema version, codec, `n_obs`/`n_vars`, on-disk dtypes, writer fingerprint — the index that ties everything together. |
-| `header.h5ad` | An empty-`X` AnnData carrying `obs`, `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` and the encoding info. `.layers` and `.raw` are not stored. |
-| `obs.parquet` | The `obs` DataFrame again, as the reader's fast path: `store.obs` reads this member and never touches `header.h5ad`. |
+| `header.h5ad` | An empty-`X` AnnData carrying `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` and the encoding info. By default (`header="no_obs"`), `obs` has no columns and a compressed integer placeholder index; real cell names are kept when `obsm` holds a DataFrame. `header="full"` keeps the obs copy. `.layers` and `.raw` are not stored. |
+| `obs.parquet` | The `obs` DataFrame and cell names, in storage order. All readers use this member for cell metadata in either header mode. |
 | the payload | One independently-decodable frame per cell, plus the `int64` offset index that addresses them. |
 | `groups.json` | *(grouped archives only)* each group label → its row range, with `role: reference \| group`. Powers `read_group` / `read_reference` / `group_spans`. |
 
@@ -382,8 +385,13 @@ path.
 | `require_unique_indices` | `True` | See [Integrity](#integrity). |
 | `overwrite` | `False` | Replace an existing archive. |
 | `tmp_dir` | `None` | Staging directory for the write. |
+| `header` | `None` | Selects `"no_obs"` for the cell layout: no obs columns in `header.h5ad`, with a compressed placeholder index (real names when `obsm` holds a DataFrame). `"full"` keeps the obs copy. The shard layout accepts only `None` or `"full"` and keeps its full header. |
 
 `cellstream.cell.write_cell_archive()` is the same writer without the layout dispatch.
+It, `CellArchiveWriter`, and `concat_cell_archives` take `header="no_obs"` by default;
+pass `header="full"` to keep the previous header form. The option sets the output mode,
+including for a re-encode or concat, independently of the inputs' modes. Metadata edits keep
+the stored mode; changing it requires rewriting the archive. Cellstream 0.12.0 can read both.
 
 ### Reading — `cellstream.open(path, exclusive=False)` → `CellStore`
 
@@ -498,12 +506,13 @@ on-disk specification of the container and the per-cell layout, including its co
 
 The v2 shard format is **frozen**: every release keeps reading v2 archives written by v0.3.0+,
 enforced by committed golden fixtures and a reverse-compatibility test. The per-cell format
-(`schema_version` 5 and 6) is **experimental and may change**.
+(`schema_version` 5 and 6) is **stable**: every release from 0.13.0 on reads both versions, and a
+reverse-compatibility test reads committed archives that 0.9.1, 0.12.0 and 0.13.0 wrote.
 
 Both are self-describing: a per-cell archive names its codec and schema version in
 `manifest.json`, archive-wide, and a reader that does not recognize either one **raises** instead
-of guessing. So an incompatible future change would take a new codec name or schema version and
-leave existing archives readable.
+of guessing. So an incompatible future change would take a new schema version and leave existing
+archives readable.
 
 Writers are a separate matter. 0.12.0 changed the write lock — its holder now deletes its lock
 file on release — and added an edit token that `CellStore`'s metadata edits check.
@@ -523,8 +532,8 @@ engines — the Rust core and, with `CELLSTREAM_DISABLE_RUST=1`, the pure-Python
 change to either path is expected to keep both green.
 
 cellstream first became public in 0.9.0, after a substantial private development history, so
-expect open ends: the per-cell format is marked experimental for a reason, and correctness work on
-the layout continues. Bug reports with a reproducing archive are the most useful thing you can send.
+expect open ends: correctness work on the per-cell layout continues. Bug reports with a
+reproducing archive are the most useful thing you can send.
 
 ---
 

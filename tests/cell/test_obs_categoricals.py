@@ -1,7 +1,7 @@
 """#344 + #345 through the cell writers and readers.
 
 A cell archive keeps an integer, float or boolean categorical obs column as it was written --
-obs.parquet's copy, which every reader returns, now agrees with header.h5ad's -- and names the
+obs.parquet's copy, which every reader returns, now agrees with a full header.h5ad's -- and names the
 groups of an integer one as pandas 2 does, on every pandas version: '0', '1', never '0.0'.
 """
 
@@ -78,7 +78,7 @@ def test_write_sharded_keeps_the_categoricals_and_names_the_groups(tmp_path, gro
     a = _adata()
     p = tmp_path / "a.csad"
 
-    cellstream.write_sharded(a, p, layout="cell", group_by=group_by)
+    cellstream.write_sharded(a, p, layout="cell", group_by=group_by, header="full")
 
     _assert_kept(p, a.obs)
     if group_by is not None:
@@ -94,7 +94,9 @@ def test_write_sharded_keeps_the_categoricals_and_names_the_groups(tmp_path, gro
 def test_the_push_writer_keeps_the_categoricals(tmp_path):
     a = _adata()
     p = tmp_path / "push.csad"
-    w = CellArchiveWriter(p, n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16")
+    w = CellArchiveWriter(
+        p, n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16", header="full"
+    )
     x = sp.csr_matrix(a.X)
     w.add_block(x[:100])
     w.add_block(x[100:])
@@ -118,7 +120,7 @@ def test_concat_keeps_the_categoricals_and_the_group_names(tmp_path):
         parts.append(p)
     out = tmp_path / "concat.csad"
 
-    concat_cell_archives(parts, out)
+    concat_cell_archives(parts, out, header="full")
 
     assert _labels(out) == _NAMES["g"]
     _assert_kept(out, pd.concat([_obs(p) for p in parts]))
@@ -255,7 +257,7 @@ def test_update_obs_keeps_the_categoricals(tmp_path, group_by):
     used to merge the two groups, so the guard refused update_obs(store.obs) outright."""
     a = _adata()
     p = tmp_path / "a.csad"
-    cellstream.write_sharded(a, p, layout="cell", group_by=group_by)
+    cellstream.write_sharded(a, p, layout="cell", group_by=group_by, header="full")
     groups = PackedArchive(p).member_bytes("groups.json")
 
     store = open_cell(p)
@@ -271,7 +273,7 @@ def test_update_obs_keeps_the_categoricals(tmp_path, group_by):
 def test_update_var_carries_the_record_over(tmp_path):
     a = _adata()
     p = tmp_path / "a.csad"
-    cellstream.write_sharded(a, p, layout="cell", group_by="g")
+    cellstream.write_sharded(a, p, layout="cell", group_by="g", header="full")
     before = PackedArchive(p).member_bytes("obs.parquet")
 
     store = open_cell(p)

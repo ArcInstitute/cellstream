@@ -152,7 +152,8 @@ def _normalize_row_ids(row_ids, n_obs):
     if row_ids.ndim != 1:
         raise ValueError(f"row_ids must be 1-dimensional, got {row_ids.ndim}D")
     if row_ids.size:
-        if not np.issubdtype(row_ids.dtype, np.integer):
+        # NumPy counts timedelta64 as an integer subtype, even for durations in ns.
+        if row_ids.dtype.kind not in "iu":
             raise TypeError(f"row_ids must have an integer dtype, got {row_ids.dtype}")
         if row_ids.dtype.kind == "u":
             if int(row_ids.max()) >= n_obs:
@@ -1013,9 +1014,10 @@ class CellStore:
         26, an index kept only as pandas metadata, which no cellstream writer stores.)
 
         These are obs.parquet's labels, as read back from it, and can differ from header.h5ad's
-        string names: an archive written from an obs with a non-string index has a non-string
-        one here. A :class:`~cellstream.cell.archive_writer.CellArchiveWriter` archive given a
-        default integer index returns an int64 index, while :func:`cellstream.read_h5ad` -- an
+        string names or its ``no_obs`` placeholder: an archive written from an obs with a
+        non-string index has a non-string one here. A
+        :class:`~cellstream.cell.archive_writer.CellArchiveWriter` archive given a default
+        integer index returns an int64 index, while :func:`cellstream.read_h5ad` -- an
         AnnData -- names the same cells ``'0'``, ``'1'``, ...
         """
         if self._obs is not None:
@@ -1080,6 +1082,12 @@ class CellStore:
         :func:`cellstream.packed.writer.update_obs_packed`); ``X`` is not touched. This store
         then re-reads the footer and drops its cached metadata.
 
+        The archive's header mode is preserved. In ``no_obs`` mode, cell labels must match
+        obs.parquet's index, stored cell names, or anndata's string form of that index; a
+        placeholder is not a cell name. The group labels are checked against obs.parquet only.
+        The header validates the new obs columns but stores none of them. An unknown header
+        mode raises :class:`~cellstream.errors.IncompatibleSchemaError` without writing.
+
         If the archive changed since this store read it -- another handle edited it, or it was
         written again at this path -- the edit raises
         :class:`~cellstream.errors.ArchiveChangedError` before writing anything, and leaves this
@@ -1139,6 +1147,12 @@ class CellStore:
         ``obsp`` / ``varp`` frame's columns -- are not the archive's names in that order. A plain
         array carries no labels, so one in input order is stored on the wrong cells, silently.
         Reorder it first: ``emb[adata.obs_names.get_indexer(store.obs.index)]``.
+
+        The header mode and cell-label rules of :meth:`update_obs` apply. In ``no_obs`` mode,
+        keeping an ``obsm`` DataFrame keeps cell names in the header; removing the last frame
+        restores the placeholder. An edit that leaves ``obsm`` out repairs placeholder-labelled
+        frames left by an older editor, provided anndata can build the cell names. Passing those
+        mismatched frames explicitly (including through ``update_all``) is refused.
 
         ``update_all=True`` writes back each field this store has LOADED -- read through
         ``self.obs``, ``self.uns``, ... -- which is how edits made in place to those cached objects

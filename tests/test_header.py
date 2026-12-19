@@ -261,3 +261,218 @@ def test_concat_cell_axis_fields_rejects_pandas_obsp():
 
     with pytest.raises(ValueError, match="pandas"):
         concat_cell_axis_fields([{}, {}], [{"g": pd.DataFrame(np.zeros((2, 2)))}] * 2)
+
+
+@pytest.mark.parametrize("value", ["no_obs", "full"])
+def test_check_header_option_accepts_the_two_modes(value):
+    from cellstream.manifest import check_header_option
+
+    assert check_header_option(value) == value
+
+
+@pytest.mark.parametrize("value", ["none", "NO_OBS", "", True, False, None, 1])
+def test_check_header_option_refuses_anything_else(value):
+    from cellstream.manifest import check_header_option
+
+    with pytest.raises(ValueError, match="'no_obs'.*'full'") as exc:
+        check_header_option(value)
+    assert repr(value) in str(exc.value)
+
+
+def test_header_mode_of_reads_the_manifest():
+    from cellstream.errors import IncompatibleSchemaError
+    from cellstream.manifest import header_mode_of
+
+    assert header_mode_of({}) == "full"
+    assert header_mode_of({"header": "no_obs"}) == "no_obs"
+    assert header_mode_of({"header": "full"}) == "full"
+    for bad in ("none", None, 1, True, [], {}):
+        with pytest.raises(
+            IncompatibleSchemaError, match="cannot edit.*nothing was written"
+        ) as exc:
+            header_mode_of({"header": bad})
+        assert repr(bad) in str(exc.value)
+
+
+def test_write_header_no_obs_writes_a_placeholder_index(tmp_path):
+    import anndata as ad
+    import h5py
+    import scipy.sparse as sp
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.obs_names = [f"BC{i:05d}" for i in range(a.n_obs)]
+    a.obsp["conn"] = sp.eye(a.n_obs, format="csr")
+    a.varp["conn"] = sp.eye(a.n_vars, format="csr")
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode="no_obs")
+    assert not p.with_name(p.name + ".full.tmp").exists()
+    with h5py.File(p, "r") as f:
+        assert len(f["obs"].attrs["column-order"]) == 0
+        index = f["obs"][f["obs"].attrs["_index"]]
+        assert index.dtype == np.dtype("int64")
+        np.testing.assert_array_equal(index[:], np.arange(60))
+        for dataset in (index, f["X/indptr"], f["X/indices"], f["X/data"]):
+            assert dataset.compression == "gzip"
+            assert dataset.shuffle
+        assert f.attrs["encoding-type"] == "anndata"
+    h = ad.read_h5ad(p)
+    assert h.n_obs == 60
+    assert list(h.obs_names) == [str(i) for i in range(60)]
+    assert len(h.obs.columns) == 0
+    assert h.X.nnz == 0 and h.X.dtype == np.dtype("float32")
+    pd.testing.assert_frame_equal(h.var, a.var)
+    assert h.uns == a.uns
+    np.testing.assert_array_equal(h.obsm["X_pca"], a.obsm["X_pca"])
+    np.testing.assert_array_equal(h.varm["coef"], a.varm["coef"])
+    for field in ("obsp", "varp"):
+        np.testing.assert_array_equal(
+            getattr(h, field)["conn"].toarray(), getattr(a, field)["conn"].toarray()
+        )
+
+
+def test_write_header_no_obs_keeps_the_names_when_obsm_holds_a_dataframe(tmp_path):
+    import anndata as ad
+    import h5py
+    from anndata.io import read_elem
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    # Default string dtype exercises nullable-string encodings on pandas 3 (spec section 4.2).
+    a.obs_names = pd.Index([f"BC{i:05d}" for i in range(a.n_obs)])
+    a.obsm["meta"] = pd.DataFrame({"value": np.arange(a.n_obs)}, index=a.obs_names)
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode="no_obs")
+    with h5py.File(p, "r") as f:
+        assert len(f["obs"].attrs["column-order"]) == 0
+        np.testing.assert_array_equal(read_elem(f["obs"][f["obs"].attrs["_index"]]), a.obs_names)
+    h = ad.read_h5ad(p)
+    pd.testing.assert_frame_equal(h.obsm["meta"], a.obsm["meta"])
+    pd.testing.assert_index_equal(h.obsm["meta"].index, h.obs_names)
+
+
+def test_write_header_no_obs_with_zero_rows(tmp_path):
+    import anndata as ad
+    import h5py
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()[:0].copy()
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode="no_obs")
+    with h5py.File(p, "r") as f:
+        index = f["obs"][f["obs"].attrs["_index"]]
+        assert index.shape == (0,)
+        assert index.dtype == np.dtype("int64")
+    assert ad.read_h5ad(p).shape == (0, 20)
+
+
+def test_write_header_full_is_what_write_h5ad_writes(tmp_path):
+    import anndata as ad
+    import h5py
+    from anndata.io import read_elem
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    reference = tmp_path / "reference.h5ad"
+    a.write_h5ad(reference)
+    expected = ad.read_h5ad(reference)
+    for kwargs in ({"mode": "full"}, {}):
+        p = tmp_path / ("full.h5ad" if kwargs else "default.h5ad")
+        write_header(a, p, **kwargs)
+        with h5py.File(p, "r") as f:
+            np.testing.assert_array_equal(read_elem(f["obs/_index"]), a.obs_names)
+            assert f["X/indptr"].compression is None
+            index = f["obs/_index"]
+            # pandas 3 stores its string index in a group, whose arrays remain uncompressed.
+            datasets = index.values() if isinstance(index, h5py.Group) else [index]
+            assert all(d.compression is None for d in datasets)
+        h = ad.read_h5ad(p)
+        pd.testing.assert_frame_equal(h.obs, expected.obs)
+        pd.testing.assert_frame_equal(h.var, expected.var)
+        assert h.uns == expected.uns
+        np.testing.assert_array_equal(h.obsm["X_pca"], expected.obsm["X_pca"])
+        np.testing.assert_array_equal(h.varm["coef"], expected.varm["coef"])
+        np.testing.assert_array_equal(h.X.toarray(), expected.X.toarray())
+
+
+@pytest.mark.parametrize("bad", ["datetime_categorical", "index_named_column"])
+def test_write_header_no_obs_refuses_an_obs_anndata_cannot_write(tmp_path, bad):
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    if bad == "datetime_categorical":
+        a.obs["when"] = pd.Categorical(pd.date_range("2020-01-01", periods=60))
+    else:
+        a.obs.index.name = "barcode"
+        a.obs["barcode"] = [f"other{i}" for i in range(a.n_obs)]
+    with pytest.raises(Exception) as full:
+        write_header(a, tmp_path / "full.h5ad", mode="full")
+    p = tmp_path / "no_obs.h5ad"
+    with pytest.raises(type(full.value)) as no_obs:
+        write_header(a, p, mode="no_obs")
+    assert type(no_obs.value) is type(full.value)
+    assert not p.exists()
+    assert not p.with_name(p.name + ".full.tmp").exists()
+
+
+def test_write_header_no_obs_refuses_what_write_h5ad_refuses(tmp_path):
+    import anndata as ad
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.obsm["bad/key"] = np.zeros((a.n_obs, 2))
+    outcomes = []
+    for mode in ("full", "no_obs"):
+        p = tmp_path / f"{mode}.h5ad"
+        try:
+            write_header(a, p, mode=mode)
+        except Exception as exc:
+            outcomes.append(("write", type(exc)))
+            if mode == "no_obs":
+                assert not p.exists()
+                assert not p.with_name(p.name + ".full.tmp").exists()
+        else:
+            with pytest.raises(Exception) as exc:
+                ad.read_h5ad(p)
+            outcomes.append(("read", type(exc.value)))
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.parametrize("mode", ["no_obs", "full"])
+def test_write_header_turns_var_strings_into_categoricals(tmp_path, mode):
+    import h5py
+    from anndata.io import read_elem
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.var["feature_types"] = ["Gene Expression"] * 20
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode=mode)
+    with h5py.File(p, "r") as f:
+        assert read_elem(f["var"])["feature_types"].dtype == "category"
+
+
+@pytest.mark.parametrize("stage", ["copy", "write_elem"])
+def test_write_header_no_obs_removes_partial_files(tmp_path, monkeypatch, stage):
+    import h5py
+
+    from cellstream import header
+
+    def fail(*args, **kwargs):
+        raise OSError("injected header failure")
+
+    if stage == "copy":
+        monkeypatch.setattr(h5py.Group, "copy", fail)
+    else:
+        monkeypatch.setattr(header, "write_elem", fail, raising=False)
+    p = tmp_path / "header.h5ad"
+    with pytest.raises(OSError, match="injected header failure"):
+        header.write_header(_make_adata_for_header(), p, mode="no_obs")
+    assert not p.exists()
+    assert not p.with_name(p.name + ".full.tmp").exists()

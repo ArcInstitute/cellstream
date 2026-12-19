@@ -56,14 +56,10 @@ def _sortable_adata():
 
 def _raises_message(tmp_path, layout, **kw):
     """Return str(exc) from write_sharded, or None if it did not raise."""
-    import warnings
-
     from cellstream.write import write_sharded
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            write_sharded(_sortable_adata(), tmp_path / f"{layout}.out", layout=layout, **kw)
+        write_sharded(_sortable_adata(), tmp_path / f"{layout}.out", layout=layout, **kw)
     except ValueError as e:
         return str(e)
     return None
@@ -92,15 +88,11 @@ def test_sort_params_raise_identically_on_both_layouts(tmp_path, kw):
 def test_valid_sort_order_still_applies_on_cell(tmp_path, sort_order):
     """The guard must not break the working modes -- and the manifest must record the mode that
     was actually applied."""
-    import warnings
-
     import cellstream
     from cellstream.write import write_sharded
 
     p = tmp_path / f"cell_{sort_order}.shad"
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        write_sharded(_sortable_adata(), p, layout="cell", group_by="plate", sort_order=sort_order)
+    write_sharded(_sortable_adata(), p, layout="cell", group_by="plate", sort_order=sort_order)
     store = cellstream.open(p)
     expected = [2, 2, 3, 3, 10, 10] if sort_order == "natural" else [10, 10, 2, 2, 3, 3]
     assert list(store.obs["plate"]) == expected

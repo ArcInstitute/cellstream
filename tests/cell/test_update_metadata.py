@@ -37,13 +37,13 @@ _CASES = {
 }
 
 
-def _write(tmp_path, case):
+def _write(tmp_path, case, **options):
     a = make_cell_adata(annotations=True)
     # A per-sample QC column, the kind the issue drops so that parts share one var for
     # concat_cell_archives.
     a.var["total_counts"] = np.asarray(a.X.sum(axis=0)).ravel().astype(np.int64)
     p = tmp_path / "a.csad"
-    cellstream.write_sharded(a, p, layout="cell", payload_checksum=True, **_CASES[case])
+    cellstream.write_sharded(a, p, layout="cell", payload_checksum=True, **_CASES[case], **options)
     return p
 
 
@@ -373,7 +373,7 @@ def test_update_obs_packed_refuses_copies_of_different_lengths(tmp_path, monkeyp
     copy with fewer rows than cells. The edit refuses before touching the archive (codex)."""
     import cellstream.packed.writer as W
 
-    p = _write_push(tmp_path, pd.RangeIndex(240))
+    p = _write_push(tmp_path, pd.RangeIndex(240), header="full")
     new_obs = cellstream.read_h5ad(p).obs  # the header's names: it passes the index check
     new_obs = new_obs.assign(qc_pass=True) if columns else new_obs.iloc[:, :0]
     real = W._parquet_obs_index
@@ -545,7 +545,9 @@ def _write_int_categorical(tmp_path, monkeypatch):
     p = tmp_path / "b.csad"
     with monkeypatch.context() as m:
         m.setattr(cellstream.header, "write_obs_parquet", write_obs_parquet_before_345)
-        cellstream.write_sharded(a, p, layout="cell", codec="pfordelta", group_by="batch")
+        cellstream.write_sharded(
+            a, p, layout="cell", codec="pfordelta", group_by="batch", header="full"
+        )
     assert _state(p)["obs"]["batch"].dtype == np.float64  # the case: the copies disagree
     return p
 
@@ -596,7 +598,7 @@ def test_update_obs_packed_refuses_a_match_with_a_copy_that_merges_groups(tmp_pa
     into t01 on read."""
     import cellstream.packed.writer as W
 
-    p = _write(tmp_path, "pfordelta-grouped")
+    p = _write(tmp_path, "pfordelta-grouped", header="full")
     obs = _state(p)["obs"]
     merged = obs["target_gene"].replace({"t02": "t01"})
     real = W._parquet_obs_column
@@ -1217,14 +1219,14 @@ def test_update_header_stores_a_pairwise_dataframe_by_its_labels(tmp_path):
         store.close()
 
 
-def _write_push(tmp_path, index):
-    """A push-written archive whose obs carries ``index``: obs.parquet keeps it as given, while
-    header.h5ad holds anndata's string names for it (#338)."""
+def _write_push(tmp_path, index, **options):
+    """A push-written archive whose obs carries ``index``: obs.parquet keeps it as given.
+    With header="full", header.h5ad holds anndata's string names for it (#338)."""
     from cellstream.cell.archive_writer import CellArchiveWriter
 
     a = make_cell_adata()
     p = tmp_path / "push.csad"
-    w = CellArchiveWriter(p, n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16")
+    w = CellArchiveWriter(p, n_vars=a.n_vars, codec="pfordelta", value_dtype="uint16", **options)
     w.add_block(a.X[:100])
     w.add_block(a.X[100:])
     w.finalize(obs=a.obs.set_axis(index), var=a.var)

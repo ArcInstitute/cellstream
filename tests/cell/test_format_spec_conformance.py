@@ -267,11 +267,16 @@ CASES = {
 }
 
 
-def _write(tmp_path, name):
+def _write(tmp_path, name, **options):
     build, kwargs, _, _ = CASES[name]
     p = tmp_path / f"{name}.csad"
     write_sharded(
-        _adata(build(), grouped="group_by" in kwargs), p, layout="cell", overwrite=True, **kwargs
+        _adata(build(), grouped="group_by" in kwargs),
+        p,
+        layout="cell",
+        overwrite=True,
+        **kwargs,
+        **options,
     )
     return p
 
@@ -475,14 +480,15 @@ def test_ungrouped_archive_has_no_groups_member(tmp_path):
     assert not spec.has("groups.json")
 
 
-def test_header_h5ad_is_a_real_h5ad_with_an_empty_x(tmp_path):
-    """Section 7: h5ad with an empty CSR X; obs/var present; storage-order obs."""
+@pytest.mark.parametrize("header", ["no_obs", "full"])
+def test_header_h5ad_is_a_real_h5ad_with_an_empty_x(tmp_path, header):
+    """Section 7: empty CSR X; obs is a placeholder or a full storage-order copy."""
     import io
 
     import h5py
     from anndata.io import read_elem
 
-    spec = _SpecReader(_write(tmp_path, "pfordelta_grouped"))
+    spec = _SpecReader(_write(tmp_path, "pfordelta_grouped", header=header))
     with h5py.File(io.BytesIO(spec.member("header.h5ad")), "r") as f:
         assert f.attrs["encoding-type"] == "anndata"
         assert f["X/data"].shape == (0,) and f["X/indices"].shape == (0,)
@@ -498,9 +504,15 @@ def test_header_h5ad_is_a_real_h5ad_with_an_empty_x(tmp_path):
         assert len(header_obs) == spec.n_obs
         assert len(header_var) == spec.n_vars
         header_obs_names = list(header_obs.index)
+        if header == "no_obs":
+            assert len(header_obs.columns) == 0
+            index = read_elem(f["obs"][f["obs"].attrs["_index"]])
+            assert index.dtype == np.dtype("int64")
+            np.testing.assert_array_equal(index, np.arange(spec.n_obs))
     obs = pd.read_parquet(io.BytesIO(spec.member("obs.parquet")))
     assert len(obs) == spec.n_obs
-    assert list(obs.index) == header_obs_names, "obs.parquet and header.h5ad must agree"
+    if header == "full":
+        assert list(obs.index) == header_obs_names, "obs.parquet and header.h5ad must agree"
     # storage order, not input order: the reference group leads
     assert obs["grp"].iloc[0] == "ctrl"
 

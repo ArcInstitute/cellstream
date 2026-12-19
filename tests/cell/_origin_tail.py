@@ -87,6 +87,7 @@ def staging_tail(
     in_offsets,
     row_nnz,
     *,
+    header_mode: str,
     obs,
     var,
     uns,
@@ -143,6 +144,7 @@ def staging_tail(
     payload_sha256 = _hash_file(payload) if payload_checksum else None
 
     manifest = _build_cell_manifest(
+        header_mode=header_mode,
         schema_version=codec_meta["schema_version"],
         codec=codec_meta["codec"],
         n_obs=n,
@@ -164,6 +166,7 @@ def staging_tail(
     )
     _write_cell_metadata_files(
         tmpd,
+        header_mode=header_mode,
         obs_storage=obs.iloc[perm].copy(),
         var=var,
         uns=uns,

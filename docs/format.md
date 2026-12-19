@@ -38,8 +38,9 @@ This document specifies the on-disk bytes well enough to write an independent re
 * **nnz** = number of *stored* values (a stored value may be zero if the caller stored one).
 * **Storage order** is the physical row order inside the archive, which for a grouped write is
   *not* the caller's input order. Row indices in this document are always storage-order
-  indices. `obs.parquet` and `header.h5ad`'s `obs` are stored in the same storage order, so the
-  archive is internally consistent and self-describing; the input order is not recorded.
+  indices. `obs.parquet` and `header.h5ad`'s cell-axis fields are in storage order; the
+  header's `obs` is either a copy or a placeholder with one row per stored cell (§7).
+  The input order is not recorded.
 * JSON members are UTF-8 and MUST be parsed as JSON, not scanned textually. The writer emits
   the footer with compact separators (`,` / `:`) and the other JSON members with
   `indent=2`, but neither is normative — a reader MUST NOT depend on JSON whitespace.
@@ -141,10 +142,10 @@ UTF-8 JSON:
   {"name":"x_payload",    "role":"payload",  "offset":4096,  "length":2536},
   {"name":"x_offsets",    "role":"offsets",  "offset":8192,  "length":328},
   {"name":"x_indptr",     "role":"indptr",   "offset":12288, "length":328},
-  {"name":"header.h5ad",  "role":"header",   "offset":16384, "length":36120},
-  {"name":"obs.parquet",  "role":"obs",      "offset":53248, "length":2163},
-  {"name":"manifest.json","role":"manifest", "offset":57344, "length":599},
-  {"name":"groups.json",  "role":"groups",   "offset":61440, "length":158}
+  {"name":"header.h5ad",  "role":"header",   "offset":16384, "length":31888},
+  {"name":"obs.parquet",  "role":"obs",      "offset":49152, "length":2163},
+  {"name":"manifest.json","role":"manifest", "offset":53248, "length":668},
+  {"name":"groups.json",  "role":"groups",   "offset":57344, "length":158}
 ]}
 ```
 
@@ -180,8 +181,9 @@ UTF-8 JSON:
 The split exists so metadata can be edited without rewriting the data. The reference
 implementation's `update_obs_packed` / `update_var_packed` / `update_header_packed`
 (`cellstream.packed.writer`) truncate the file at `shard_region_end` and re-append the metadata
-region, footer and trailer. `update_header_packed` replaces any of `header.h5ad`'s `obs`, `var`,
-`uns`, `obsm`, `varm`, `obsp` and `varp`, each one whole; the other two edit one field each.
+region, footer and trailer. `update_header_packed` replaces any of `obs`, `var`, `uns`, `obsm`,
+`varm`, `obsp` and `varp`, each one whole; the other two edit one field each. The header mode
+(§6.8) determines whether the rewritten header keeps `obs` columns.
 
 * Every member stored wholly below `shard_region_end` — for a cell archive `x_payload`,
   `x_offsets` and `x_indptr` — keeps its bytes and its footer entry exactly; no byte below the
@@ -194,6 +196,8 @@ region, footer and trailer. `update_header_packed` replaces any of `header.h5ad`
   manifest it wrote keeps every other byte.
 * An edit given the token its caller read (§6.7) compares it with the archive's, under the write
   lock and before writing anything, the `.tailbak` included, and refuses the edit if they differ.
+  It then checks the header mode (§6.8), before checking for unpreservable members or validating
+  arguments. An unknown mode MUST be refused with `IncompatibleSchemaError`, nothing written.
 * If the archive holds any other member — one not wholly below the boundary, under a name other
   than those four — the edit refuses before truncating anything, since the rewrite would delete
   it. It also refuses a member below the boundary that carries one of those four names, which the
@@ -202,15 +206,60 @@ region, footer and trailer. `update_header_packed` replaces any of `header.h5ad`
   `obs` that lacks the `group_by` column or gives any row a different group label, again before
   truncating anything: `groups.json` is carried over as written, so it would no longer describe
   `obs`. A row's label is read as §8 names it, except that a missing value stays distinct from
-  the literal `"nan"`, and the new column passes if it matches the stored one in either
-  `header.h5ad` or `obs.parquet`, which can name the same group differently when `obs.parquet`
-  predates §7's categoricals record — `obs.parquet`'s only while it groups the rows exactly as
-  `header.h5ad`'s does, since a lossy read-back can merge two groups. A dtype change that keeps
-  every label is accepted; relabelling or regrouping needs a re-write.
+  the literal `"nan"`. With `header` absent or `"full"`, the new column passes if it matches
+  the stored one in either `header.h5ad` or `obs.parquet`, which can name the same group
+  differently when `obs.parquet` predates §7's categoricals record — `obs.parquet`'s only while
+  it groups the rows exactly as `header.h5ad`'s does, since a lossy read-back can merge two
+  groups. A dtype change that keeps every label is accepted; relabelling or regrouping needs
+  a re-write.
+  With `header="no_obs"`, the guard compares only with `obs.parquet`'s column.
 * A new `obsm` / `obsp` value is taken to be in storage order (§1). The edit checks its shape,
   and a DataFrame's labels — its index, and an `obsp` / `varp` frame's columns — against the
   stored names in that order, but cannot check the order of a plain array: one in the caller's
   input order is stored, misaligned with `obs`, without an error.
+
+**Edits with `header="no_obs"` MUST keep that mode.** An edit MUST NOT add, remove or change
+the `header` key, including when it is absent. For a `no_obs` archive:
+
+* Cell labels — a new `obs` index, an `obsm` DataFrame's index, or an `obsp` DataFrame's index
+  and columns — MUST match, in storage order, one of these sets, checked in order:
+  `obs.parquet`'s index; the stored header's names when they are cell names; then
+  `obs.parquet`'s index in anndata's string form. The last set is computed only if needed and
+  is unavailable if anndata cannot build it (for example, a datetime index on anndata 0.13).
+  Comparisons MUST compare labels exactly, accepting the same strings across pandas string
+  dtypes. An integer index dataset in the stored header is a placeholder, not cell names.
+  The strings `"0" … "n_obs-1"` left by an older editor are also a placeholder when
+  `obs.parquet`'s index converted to strings differs from them. Such placeholder labels
+  MUST NOT be accepted as cell labels on an archive with different real names.
+* An `obs` edit MUST keep `obs.parquet`'s own index, relabelling the accepted new frame with it.
+  Without an `obs` edit, the parquet member is carried over byte-for-byte.
+* The header MUST be rebuilt in the `no_obs` form (§7), preserving each field not replaced by
+  the edit. New `obs` columns MUST undergo the full-header write's validation before being
+  omitted; a refused column MUST leave the archive unchanged. The validating obs index MUST
+  be named as `obs.parquet`'s index is. It uses stored cell names when available; otherwise,
+  if a new column is named like that index, it uses the index in anndata's string form,
+  refusing the edit if those names cannot be built; otherwise it uses placeholder strings.
+  The index's HDF5 key is its name, or `_index` when unnamed.
+  An edit that needs no cell names MUST NOT require their reconstruction from parquet.
+* Columns named after the index can therefore validate differently from a full-header edit.
+  Without stored cell names, a same-named column is compared with parquet's read-back index
+  in anndata's string form; an integer categorical index with missing values can read back as
+  float, giving `"1.0"` where a full header kept `"1"`. A column path below the index's HDF5
+  key, such as `barcode/score` beside an index named `barcode`, can also collide differently:
+  the validating placeholder is a dataset with anndata 0.12 or a nullable-string group with
+  0.13, while a categorical index is a group. anndata 0.13 refuses `/` in keys by default in
+  both modes. Every other column validates as in a full edit. Initial writes validate `obs`
+  exactly as full writes do (§7).
+* When the resulting `obsm` holds a DataFrame, the rebuilt header MUST use stored cell names
+  if available, otherwise `obs.parquet`'s index in anndata's string form. If those names cannot
+  be built or written, the edit MUST fail without writing anything. Accepted new frames MUST
+  be relabelled with those names; frames carried over from the stored header MUST be
+  relabelled by position, since their rows are already in storage order. Removing the last
+  `obsm` DataFrame restores the integer placeholder. This also normalizes a header inflated
+  by an older editor (§11).
+
+These rules also apply to `CellStore.update_header(update_all=True)`. With `header` absent or
+`"full"`, edits keep the full header and its existing either-copy label and group checks.
 
 `CellStore.update_obs` / `update_var` / `update_header` call those functions with the token the
 store holds, and then re-read that store's footer. An edit through a store that read the archive
@@ -264,7 +313,7 @@ Consequences a reader should know about:
 | `x_payload` | `payload` | yes | concatenated per-cell frames, storage order (§5) |
 | `x_offsets` | `offsets` | yes | `i64[n_obs+1]` byte offsets into `x_payload` (§4) |
 | `x_indptr` | `indptr` | yes | `i64[n_obs+1]` CSR row pointer, cumulative nnz (§4) |
-| `header.h5ad` | `header` | yes | an h5ad holding everything except `X` (§7) |
+| `header.h5ad` | `header` | yes | an h5ad with empty `X`, `var` / `uns` / annotation matrices, and `obs` as a copy or a placeholder (§7) |
 | `obs.parquet` | `obs` | yes | `obs` as parquet, storage order (§7) |
 | `manifest.json` | `manifest` | yes | the schema, dtypes and codec (§6) |
 | `groups.json` | `groups` | grouped only | group label → storage row span (§8) |
@@ -469,6 +518,7 @@ One JSON object. Example (pfordelta, ungrouped):
  "sort_order": null,
  "payload_sha256": null,
  "indices_canonical": true,
+ "header": "no_obs",
  "writer_fingerprint": {"cellstream_version": "0.8.1", "writer_kind": "cell"},
  "created_at": "2026-08-19T08:37:53Z",
  "edit_token": "6f1c0a3e9b2d4c57a8e4f0b1d2c3e4f5"
@@ -573,19 +623,53 @@ file for a while after another host replaced it — about 1 s on WekaFS — an e
 after another host wrote the archive again can read the replaced archive, pass the comparison,
 and then rewrite the new one. The reference implementation does not yet close this window.
 
-Unknown top-level manifest keys MUST be ignored.
+### 6.8 Header mode
+
+| field | meaning |
+|---|---|
+| `header` | Optional string: `"no_obs"` or `"full"`. Absent means `"full"`. New cell archives default to `"no_obs"`; the forms are specified in §7. |
+
+The key is additive: it does not change `schema_version`. Readers MUST ignore it and take
+`obs` and cell names from `obs.parquet` in either mode. Editors MUST preserve the key exactly,
+including its absence, and MUST refuse an unknown value, non-strings included, with
+`IncompatibleSchemaError` before writing anything (§2.4). `"none"` is reserved for a future
+header-less schema and is not accepted. Changing modes requires rewriting the archive.
+
+Unknown top-level manifest keys MUST be ignored by readers.
 
 ---
 
 ## 7. `header.h5ad` and `obs.parquet`
 
-**`header.h5ad`** is a standard h5ad file — readable by `anndata` as-is — carrying everything
-except the matrix. `X` is present but **empty**: a CSR group whose `indptr` has `n_obs + 1`
+**`header.h5ad`** is a standard h5ad file — readable by `anndata` as-is — carrying `var`, `uns`,
+`obsm`, `varm`, `obsp` and `varp`, with `obs` in one of the two forms below.
+`X` is present but **empty**: a float32 CSR group whose `indptr` has `n_obs + 1`
 entries and whose `data` / `indices` are zero-length, so the shape round-trips without storing
-values. `obs`, `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` are stored normally, with
-`obs`/`obsm`/`obsp` already permuted into storage order (`obsp`, being cell × cell, on both
-axes). It is the reference for everything except `obs` — `var`, `uns`, `obsm`, `varm`, `obsp`,
-`varp` live only here, so for those there is nothing to disagree with. For `obs` see below.
+values. `obsm` and `obsp` are already permuted into storage order (`obsp`, being cell × cell,
+on both axes). `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` live only here.
+
+* **`header="full"`**, also the meaning of an absent key: `obs` holds its columns and cell
+  names in storage order, as `AnnData.write_h5ad` writes them with its defaults. This is the
+  header form written by cellstream 0.12.0.
+* **`header="no_obs"`**, the new default: `obs` MUST have `n_obs` rows and no columns. When
+  no value of `obsm` is a DataFrame, its index MUST be int64 `0 … n_obs-1`, stored with
+  deflate (gzip) and shuffle. For `n_obs == 0` this is a zero-length int64 index. When any
+  value of `obsm` is a DataFrame, the index MUST instead hold real cell names, with each frame
+  labelled identically, as anndata requires. A write uses the names a full write would store
+  (anndata's string conversion of the input obs index); edits follow §2.4. The obs index and
+  empty `X` datasets are stored with deflate and shuffle. All other fields use the full
+  header's encodings unchanged.
+
+The reference writer first writes a full temporary header with `AnnData.write_h5ad`, including
+`obs`, then copies every element except `obs` and `X`, and the root attributes, into the final
+header. It writes the reduced `obs` and empty `X` with `anndata.io.write_elem` and removes the
+temporary file. Thus both modes perform the same anndata validations and string-to-categorical
+conversion, even for obs columns that `no_obs` omits. Older editors can leave columns and
+placeholder strings in a `no_obs` header (§11); readers MUST NOT use them as cell metadata.
+
+`header.h5ad` MUST use only filters built into HDF5 — deflate and shuffle — and MUST NOT use
+a plugin filter anywhere in the file. Plain HDF5 and anndata MUST be able to read it without
+loading a filter plugin.
 
 Because it is a real h5ad, a reader can hand the member's byte range to HDF5 directly — the
 reference implementation exposes a seekable window over the archive's `mmap` and never copies
@@ -593,8 +677,8 @@ the member out.
 
 **`obs.parquet`** is `obs` written as parquet, in the same storage order, with `obs_names` as
 the index. It exists so `obs` can be read by tool-agnostic readers (polars, duckdb, pandas)
-without an HDF5 dependency, and it is what the reference reader actually uses: `CellStore.obs`
-reads the parquet member, never the h5ad's `obs`.
+without an HDF5 dependency. Readers MUST take `obs` and cell names from this member, never
+from the h5ad's `obs`, in either header mode.
 
 Parquet keeps a pandas categorical whose categories are strings or bytes, with its categories,
 unused ones included, in their order. For integer, float or boolean categories it stores the
@@ -616,12 +700,12 @@ holds. A reader that ignores the key gets the column as the plain values stored,
 into `float64` once an integer is missing, as above. An `obs.parquet` written
 before the record existed carries none, and reads as `pd.read_parquet` returns it. Datetime and
 timedelta categories are dropped too, and not recorded, but no cellstream archive holds such a
-column: `anndata` cannot write one to `header.h5ad`, so a write or an edit given one fails.
+column: `anndata` cannot write one in the full-header validation performed in both modes,
+so a write or an edit given one fails even when the final header omits obs columns.
 
-**Neither member overrides the other.** A write stores the same DataFrame in both, in storage
-order, and an edit that changes `obs` rewrites both (§2.4), so they hold the same cells in the
-same order, with the same columns. Their values need not compare equal, though, because each
-format stores some types its own way. `header.h5ad` names cells with strings, as `anndata` does,
+**In full mode the two copies need not compare equal**, because each format stores some types
+its own way. A write stores the same DataFrame in both, in storage order, and an obs edit
+rewrites both (§2.4). `header.h5ad` names cells with strings, as `anndata` does,
 while `obs.parquet` stores the index as parquet does: a push-written archive whose `obs` had
 pandas' default integer index reads back int64 `0, 1, …` from `obs.parquet` and `"0", "1", …`
 from `header.h5ad`. In `header.h5ad`, `anndata` also stores a plain string column with fewer
@@ -630,7 +714,7 @@ distinct strings than rows as a categorical, which `obs.parquet` keeps as string
 above does not cover: every one in a file written before the record existed, one its size limit
 left out, and a categorical index of those types, which the record never covers. A reader that
 took `obs` from `header.h5ad` could return different metadata from the reference API for the same
-file; if a reader validates only one, `obs.parquet` is the one the reference implementation reads.
+file; `obs.parquet` is the authority for readers in both modes.
 
 Two fields the cell layout does **not** store, both dropped with a warning at write time:
 `layers`, and `.raw`.
@@ -802,6 +886,23 @@ and the decode-level bound).
   (zstd) are the cell layout's only versions.
 * Additive metadata — a new manifest key, a new footer member entry key — does not bump the
   version. Readers MUST ignore keys they do not know, which is what makes that safe.
+  `header` (§6.8) is such a key: cellstream 0.12.0 and earlier readers take obs from parquet
+  and can read `no_obs` archives. Older readers can emit anndata's "Transforming to str index."
+  warning for the integer placeholder. Full-mode archives differ from 0.12.0's only by the key.
+  This does not remove dependency-stack limitations shared by both modes: an `obsm` DataFrame
+  written on pandas 3 / anndata 0.13 can fail 0.12.0's `gather_rows_adata` on pandas 2 /
+  anndata 0.12 because the frame's string-index dtype differs from parquet's read-back dtype.
+* Older metadata editors re-inflate a `no_obs` header: any edit converts its placeholder to
+  strings, and an obs edit writes columns back into it. They preserve the manifest key, so a
+  subsequent edit by a mode-aware editor rebuilds the reduced header (§2.4). Their either-copy
+  label checks also accept placeholder strings as cell labels, including DataFrame labels;
+  edits are still applied by position. If an old editor adds an `obsm` DataFrame under
+  placeholder names that differ from the real names, AnnData reads of the archive fail with
+  anndata 0.13.4 and earlier, in old and new cellstream versions alike, and with later anndata
+  return the frame under the placeholder labels. An edit that leaves `obsm` out relabels the carried-over frames by position
+  and repairs this, provided real names can be built. If they cannot, removing the frames
+  permits the edit; passing the mismatched frames back explicitly, including through
+  `update_all=True`, is refused. Upgrade every writer of an archive together.
 * The container (`SHPK` version 1) is shared by both layouts and has not changed.
 * The write lock's protocol changed after 0.11.0, when the holder began deleting `<file>.lock` on
   release (§2.4). Writers of one archive from before and after that change do not exclude each
@@ -810,9 +911,9 @@ and the decode-level bound).
   every earlier release — carry `manifest.json` over byte-for-byte when they edit an archive, so
   their edits keep the token, and a newer store that read the archive before such an edit does
   not see it. As with the lock, upgrade every writer of an archive together.
-* `layout="cell"` is currently marked **experimental** by the writer, which warns that the
-  on-disk layout may change in a future release. This document specifies what versions 5 and 6
-  are; it is not yet a stability promise that no version 7 will exist.
+* Versions 5 and 6 are **stable**: every cellstream release from 0.13.0 on reads both. An
+  incompatible change to the layout takes a new `schema_version`, and later releases keep
+  reading 5 and 6 alongside it.
 * Compression output is **not** a contract. The guarantee is **decode identity**, not byte
   identity of a re-encode: a zstd or FastPFor version bump may legitimately change the bytes
   for the same input.
@@ -829,27 +930,28 @@ and the decode-level bound).
 
 ## Appendix A — worked example
 
-A 40 × 300 integer archive, `codec="pfordelta"`, grouped on a 3-label `obs` column with `ctrl`
-as reference. Written by the reference implementation, and reproduced by
+A 40 × 300 integer archive, `codec="pfordelta"`, `header="no_obs"`, grouped on a 3-label `obs`
+column with `ctrl` as reference. Written by the reference implementation, and reproduced by
 `tests/cell/test_format_spec_conformance.py`.
 
-The **offsets** and the **structural** numbers below are what the test enforces. The two
-byte *sizes* that depend on a third party are informative: `x_payload` on the FastPFor build,
-`header.h5ad` on the installed `h5py` / `anndata`.
+The test enforces the **data-member offsets** and **structural** numbers below, including
+`shard_region_end`; metadata offsets and lengths are measured examples. Byte sizes depend on
+the codec and metadata libraries, and on the manifest fields present. This example was measured
+with Python 3.11, anndata 0.12.19, h5py 3.16.0, pandas 2.3.3 and pyarrow 25.0.1.
 
 ```
-size 62206 bytes                            offset  length
+size 58110 bytes                            offset  length
   head block                                     0    4096   "SHPK" + u16 1, NUL-padded
   x_payload                                   4096    2536   40 frames, storage order
   x_offsets                                   8192     328   = 8 * 41
   x_indptr                                   12288     328   = 8 * 41 ; [40] == 960 == total_nnz
 --- shard_region_end = 16384 ---------------------------------------------------------------
-  header.h5ad                                16384   36120   empty CSR X, obs/var in storage order
-  obs.parquet                                53248    2163
-  manifest.json                              57344     599
-  groups.json                                61440     158   ctrl:[0,10) a:[10,23) b:[23,40)
-  footer (JSON, unaligned)                   61598     544
-  trailer                                    62142      64   "SHPKEND\0", CRC-32 of the footer
+  header.h5ad                                16384   31888   empty CSR X, int64 obs placeholder, var
+  obs.parquet                                49152    2163
+  manifest.json                              53248     668
+  groups.json                                57344     158   ctrl:[0,10) a:[10,23) b:[23,40)
+  footer (JSON, unaligned)                   57502     544
+  trailer                                    58046      64   "SHPKEND\0", CRC-32 of the footer
 ```
 
 `x_offsets[40] == 2536 == len(x_payload)`: frames are contiguous and cover the member exactly.

@@ -12,9 +12,10 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from cellstream import header
+from cellstream import header as _header
 from cellstream import lock as _lock
 from cellstream.errors import ArchiveExistsError, LossyCastError
+from cellstream.manifest import check_header_option
 from cellstream.narrow import _uint_dtype_from_max
 from cellstream.packed.writer import _PackedFileWriter
 
@@ -142,6 +143,11 @@ class CellArchiveWriter:
         directory, at the cost of one full payload copy at ``finalize``. Never
         ``TMPDIR``/``/tmp`` by default -- same rationale as ``write_cell_archive``'s
         ``tmp_dir``.
+    header
+        ``"no_obs"`` (default) stores no obs columns in ``header.h5ad``, with a compressed
+        integer placeholder index (cell names instead when obsm holds a DataFrame) and
+        empty CSR X. ``"full"`` keeps obs columns and cell names in ``header.h5ad``.
+        Cell metadata remains in ``obs.parquet``; the mode is recorded in ``manifest.json``.
     """
 
     def __init__(
@@ -161,7 +167,9 @@ class CellArchiveWriter:
         require_unique_indices=True,
         unsafe_no_lock=False,
         tmp_dir=None,
+        header: str = "no_obs",
     ):
+        self._header_mode = check_header_option(header)
         self.path = Path(path)
         if self.path.exists() and not overwrite:
             raise ArchiveExistsError(f"{self.path} already exists. Pass overwrite=True.")
@@ -496,6 +504,7 @@ class CellArchiveWriter:
                     [src],
                     in_offsets,
                     row_nnz,
+                    header_mode=self._header_mode,
                     obs=obs,
                     var=var,
                     uns=dict(uns) if uns else {},
@@ -801,6 +810,7 @@ def concat_cell_archives(
     tmp_dir=None,
     annotations="preserve",
     member_sha256=False,
+    header: str = "no_obs",
 ):
     """Merge N self-describing cell archives into one canonical archive by copying frames byte for
     byte -- no decode, no re-encode. Group/sort params default to the parts' manifests (must agree).
@@ -860,12 +870,19 @@ def concat_cell_archives(
         When True, return ``{member name: sha256 hex}`` for every member of the packed file, in
         footer order, hashed from the bytes as they are written (``manifest.json`` as stored, with
         its ``created_at``). Default False hashes nothing beyond ``payload_checksum``.
+    header
+        ``"no_obs"`` (default) stores no obs columns in ``header.h5ad``, with a compressed
+        integer placeholder index (cell names instead when obsm holds a DataFrame) and
+        empty CSR X. ``"full"`` keeps obs columns and cell names in ``header.h5ad``.
+        Cell metadata remains in ``obs.parquet``; the mode is recorded in ``manifest.json``.
 
     Returns
     -------
     dict[str, str] or None
         The member digests when ``member_sha256``, else None.
     """
+    header_mode = check_header_option(header)
+
     from .reader import CellStore, open_cell
 
     out = Path(out)
@@ -936,7 +953,7 @@ def concat_cell_archives(
                 # cost (see the docstring).
                 obsm_cat, varm_cat, obsp_cat, varp_cat = {}, {}, {}, {}
             else:
-                obsm_cat, obsp_cat = header.concat_cell_axis_fields(
+                obsm_cat, obsp_cat = _header.concat_cell_axis_fields(
                     [s.obsm for s in stores], [s.obsp for s in stores]
                 )
                 # Feature axis: all parts share var (checked above), so varm/varp are INHERITED from
@@ -1050,6 +1067,7 @@ def concat_cell_archives(
                 sources,
                 in_offsets,
                 row_nnz,
+                header_mode=header_mode,
                 obs=obs,
                 var=stores[0].var,
                 uns=stores[0].uns,

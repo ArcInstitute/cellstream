@@ -50,7 +50,9 @@ def test_writer_stores_permuted_annotations_grouped(tmp_path):
     out = tmp_path / "grp.shad"
     write_cell_archive(a, out, group_by="target_gene")
     hdr = PackedArchive(out).header_adata()  # storage order
-    expected = a[list(hdr.obs_names)]  # anndata reindex permutes obsm rows + obsp both axes
+    with open_cell(out) as store:
+        # Cell names come from obs.parquet; the default header's index is a placeholder.
+        expected = a[list(store.obs_names)]  # permutes obsm rows + obsp both axes
     np.testing.assert_array_equal(hdr.obsm["X_pca"], expected.obsm["X_pca"])
     np.testing.assert_array_equal(
         hdr.obsp["connectivities"].toarray(), expected.obsp["connectivities"].toarray()
@@ -210,14 +212,14 @@ def test_ungrouped_write_skips_obsm_obsp_permute(tmp_path, engine_env, monkeypat
     a = make_cell_adata(annotations=True)
     assert a.obsm and a.obsp  # precondition: the wasteful path only bites non-empty annotations
 
-    real = cell_writer.header.permute_cell_axis_fields
+    real = cell_writer._header.permute_cell_axis_fields
     seen = []
 
     def spy(obsm, obsp, perm):
         seen.append(perm)
         return real(obsm, obsp, perm)
 
-    monkeypatch.setattr(cell_writer.header, "permute_cell_axis_fields", spy)
+    monkeypatch.setattr(cell_writer._header, "permute_cell_axis_fields", spy)
 
     out = tmp_path / "u.shad"
     write_cell_archive(a, out)  # ungrouped

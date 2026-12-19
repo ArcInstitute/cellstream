@@ -1,11 +1,8 @@
-"""header.h5ad: full obs/var/uns/obsm/varm with no X.
+"""header.h5ad holds var/uns/obsm/varm/obsp/varp with an empty X.
 
-The header is authoritative for cross-shard metadata. Per-shard /obs
-is frozen at write time; if the header is updated, per-shard /obs
-becomes stale by design (shards still readable as standalone h5ad).
-
-obs.parquet is a convenience cache of header.obs in parquet format,
-for tool-agnostic reads (polars, duckdb, pandas).
+Its obs is a copy ("full") or a placeholder ("no_obs"); cell readers use obs.parquet
+for obs and cell names. In "no_obs" mode, an obsm DataFrame requires the header to
+keep the cell names instead of an integer placeholder, still without obs columns.
 """
 
 from __future__ import annotations
@@ -16,12 +13,17 @@ import warnings
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from anndata.io import read_elem
+from anndata.io import read_elem, write_elem
 
 from cellstream.errors import IncompatibleSchemaError
+from cellstream.manifest import HEADER_FULL, check_header_option
+
+# Built-in HDF5 filters keep the header readable without plugins (spec section 4.4).
+_BUILTIN_COMPRESSION = {"compression": "gzip", "shuffle": True}
 
 #: The obs.parquet footer key recording the categorical columns parquet stores as plain values,
 #: which ``read_obs_parquet`` rebuilds from it (#345).
@@ -194,17 +196,22 @@ def concat_cell_axis_fields(obsm_dicts, obsp_dicts) -> tuple[dict, dict]:
     )
 
 
-def write_header(adata: ad.AnnData, path: str | Path) -> None:
-    """Write a header.h5ad containing obs, var, uns, obsm, varm, obsp, varp; X is empty CSR.
+def write_header(adata: ad.AnnData, path: str | Path, *, mode: str = HEADER_FULL) -> None:
+    """Write var/uns/obsm/varm/obsp/varp with empty CSR X and the requested obs mode.
+
+    ``mode="full"`` (default) keeps obs as written by AnnData. ``"no_obs"`` stores no
+    obs columns and a compressed integer placeholder index, or the cell names when
+    obsm contains a DataFrame (spec section 4.2).
 
     ``obsp``/``varp`` (pairwise graphs) are serialized when non-empty (Bucket 3).
-    A no-graph header is byte-identical to the pre-Bucket-3 output — anndata writes
-    no ``obsp``/``varp`` groups for empty ``OverloadedDict``s. The cell-axis ``obsp``
-    is expected to already be in partition order: the caller permutes it (in-memory
-    grouped writes via ``adata[perm].copy()``; grouped path writes via
-    ``_write_permuted_metadata``). ``layers``/``.raw`` are still written separately
-    by the multi-matrix writer, not here.
+    With ``mode="full"``, a no-graph header is byte-identical to the pre-Bucket-3
+    output — anndata writes no ``obsp``/``varp`` groups for empty ``OverloadedDict``s.
+    The cell-axis ``obsp`` is expected to already be in partition order: the caller
+    permutes it (in-memory grouped writes via ``adata[perm].copy()``; grouped path
+    writes via ``_write_permuted_metadata``). ``layers``/``.raw`` are still written
+    separately by the multi-matrix writer, not here.
     """
+    check_header_option(mode)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -217,14 +224,47 @@ def write_header(adata: ad.AnnData, path: str | Path) -> None:
         obsm=dict(adata.obsm),
         varm=dict(adata.varm),
     )
-    # Attach obsp/varp only when non-empty, so a no-graph header stays
+    # Attach obsp/varp only when non-empty, so a no-graph full-mode header stays
     # byte-identical to the pre-Bucket-3 output on every anndata version (passing
     # an empty dict to the constructor can still materialize an empty group).
     for k, v in adata.obsp.items():
         h.obsp[k] = v
     for k, v in adata.varp.items():
         h.varp[k] = v
-    h.write_h5ad(path)
+    if mode == HEADER_FULL:
+        h.write_h5ad(path)
+        return
+
+    # Serialize the full header first so both modes apply the installed anndata's
+    # validation and string-to-categorical conversion, including obs (spec section 4.2).
+    # Copying its other elements preserves their version-specific encodings and attributes.
+    tmp = path.with_name(path.name + ".full.tmp")
+    try:
+        h.write_h5ad(tmp)
+        with h5py.File(tmp, "r") as src, h5py.File(path, "w") as dst:
+            dst.attrs.update(src.attrs)
+            for name in src:
+                if name not in ("obs", "X"):
+                    src.copy(src[name], dst, name=name)
+            write_elem(
+                dst,
+                "X",
+                sp.csr_matrix((h.n_obs, h.n_vars), dtype="float32"),
+                dataset_kwargs=_BUILTIN_COMPRESSION,
+            )
+            # AnnData checks obsm DataFrame labels against obs_names when reading, so
+            # those headers must retain names even though readers use obs.parquet for obs.
+            obs_frame = pd.DataFrame(
+                index=h.obs_names
+                if any(isinstance(v, pd.DataFrame) for v in h.obsm.values())
+                else pd.RangeIndex(h.n_obs)
+            )
+            write_elem(dst, "obs", obs_frame, dataset_kwargs=_BUILTIN_COMPRESSION)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_header_obs(path: str | Path) -> pd.DataFrame:
@@ -282,7 +322,7 @@ def _categoricals_record(obs: pd.DataFrame) -> bytes | None:
             warnings.warn(
                 f"obs column {name!r} has {len(categories)} categories, too many for obs.parquet "
                 f"to record (more than {_MAX_RECORD_BYTES} bytes), so it will read back as plain "
-                "values rather than as a categorical; header.h5ad keeps it as written.",
+                "values rather than as a categorical.",
                 UserWarning,
                 stacklevel=3,
             )

@@ -1817,7 +1817,8 @@ def _normalize_key(key, n_obs):
     # Scalar int -> single-row selection (matches v1's __getitem__). Exclude
     # bool: Python's bool subclasses int, so True/False would otherwise be
     # silently read as integer row indices 1/0 instead of being rejected.
-    if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+    # np.timedelta64 also subclasses np.integer and int() can yield a nanosecond count.
+    if isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.timedelta64)):
         key = np.array([int(key)], dtype=np.int64)
     arr = np.asarray(key)
     if arr.dtype == bool:
@@ -1831,7 +1832,7 @@ def _normalize_key(key, n_obs):
     # 1.9 -> 1 — matching numpy + v1's rejection of non-integer ndarrays. An
     # empty array is exempt: np.asarray([]) is float64 but a zero-length
     # selection is always valid.
-    if arr.size > 0 and not np.issubdtype(arr.dtype, np.integer):
+    if arr.size > 0 and arr.dtype.kind not in "iu":
         raise TypeError(f"integer index array must have an integer dtype, got {arr.dtype}")
     # Shape error uses ValueError to match v1's ShardedH5adView.from_int_array.
     if arr.ndim != 1:

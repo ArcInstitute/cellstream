@@ -4,6 +4,54 @@ All notable changes to **cellstream** are documented here. The format is based o
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] — 2026-12-18
+
+**New cell archives leave the obs copy out of `header.h5ad`, and the per-cell format is no longer
+experimental.** cellstream 0.12.0 reads the archives this release writes, and `header="full"`
+writes the previous header (see Added and Changed). Every release from 0.13.0 on reads the
+per-cell format's `schema_version` 5 and 6. **Upgrade every writer of an archive together:** a
+metadata edit by an older release re-inflates the reduced header and accepts its placeholder
+names as cell labels; docs/format.md section 11 has the details.
+
+### Added
+
+- **`header="no_obs"` / `"full"` on the four cell writers, and the `header` manifest key.**
+  `write_cell_archive`, `CellArchiveWriter`, `concat_cell_archives`, and
+  `write_sharded(layout="cell")` record the output mode; an absent key means `"full"`.
+  `write_sharded`'s `header=None` selects the layout's default; the shard layout keeps its full
+  header and accepts only `None` or `"full"`. Metadata edits preserve the mode. Full-mode edits
+  keep both obs copies and their either-copy checks; no-obs edits check labels against
+  `obs.parquet`, stored cell names when present, or anndata's string form, check `group_by`
+  against parquet, and rebuild the reduced header. Unknown modes refuse an edit before any
+  write. The key is additive, with no schema bump: cellstream 0.12.0 reads both modes. Older
+  editors re-inflate a reduced header and accept placeholder strings as labels; upgrade every
+  writer of an archive together. A later mode-aware edit normalizes the header again.
+
+### Changed
+
+- **`layout="cell"` is no longer experimental.** `write_sharded(layout="cell")` no longer emits
+  the `UserWarning` "layout='cell' is an experimental flat per-cell format …". The per-cell format
+  now carries a compatibility promise (docs/format.md section 11): every cellstream release from
+  0.13.0 on reads `schema_version` 5 (pfordelta) and 6 (zstd), and an incompatible change to the
+  layout takes a new `schema_version` while later releases keep reading 5 and 6. A
+  reverse-compatibility test, `tests/cell/test_golden_reverse_compat.py`, reads committed archives
+  of both versions that 0.9.1, 0.12.0 and 0.13.0 wrote, the last with `header="no_obs"`.
+- **New cell archives omit the obs copy from `header.h5ad` by default.** With
+  `header="no_obs"`, the header keeps `n_obs` rows, no obs columns, and a compressed integer
+  placeholder index (real cell names when `obsm` holds a DataFrame); obs and cell names remain
+  in `obs.parquet`, which every reader already uses. On a STARsolo raw matrix with a median
+  one value per row, the previous header accounted for about 57% of each row's archive bytes.
+  Pass `header="full"` to keep the previous header.
+
+### Fixed
+
+- **NumPy `timedelta64` durations are no longer read as row ids** (ArcInstitute/cellstream#5,
+  Ziyan Zhuang). NumPy counts `timedelta64` as an integer type, so
+  `CellStore.gather_rows(np.timedelta64(1, "ns"))` returned row 1, an array of 1 ns and 2 ns
+  returned rows 1 and 2, and so did a shard archive's `archive[...].to_anndata()`. Both reads now
+  raise `TypeError` for a `timedelta64` scalar, 0-D array or non-empty 1-D array, as they do for
+  float selectors of those shapes; an empty 1-D array still selects no rows.
+
 ## [0.12.0] — 2026-12-12
 
 **Upgrade every writer of an archive together.** Two changes in this release protect an archive
@@ -589,13 +637,14 @@ placeholder was uploaded to PyPI in July 2026 to reserve the name and contains n
 
 ### Known limitations
 
-> ⚠️ **This list describes 0.9.0 and is left as the record of what that release shipped.** One of
-> its entries is no longer true of the current release: **CPython 3.13 is supported from 0.9.2**,
-> from the sdist — there is still no cp313 wheel. So the "3.11 or 3.12 is the only supported
-> configuration" bullet below, and its **CPython 3.13** sub-entry, describe 0.9.0 only. Everything
-> else here still holds: the x86_64/SSE4.1 floor, glibc ≥ 2.28, aarch64, Windows, the experimental
-> per-cell format, `layout="shard"`, and `.layers`/`.raw`. See the 0.9.2 entry above for the
-> current platform matrix.
+> ⚠️ **This list describes 0.9.0 and is left as the record of what that release shipped.** Some of
+> its entries are no longer true of the current release. **CPython 3.13 is supported from 0.9.2**,
+> from the sdist, and has a cp313 wheel from 0.10.0. So the "3.11 or 3.12 is the only supported
+> configuration" bullet below, and its **CPython 3.13** sub-entry, describe 0.9.0 only. **The
+> per-cell format is no longer experimental from 0.13.0**: every release from 0.13.0 on reads
+> `schema_version` 5 and 6, so the first bullet below no longer holds either. Everything else here
+> still holds: the x86_64/SSE4.1 floor, glibc ≥ 2.28, aarch64, Windows, `layout="shard"`, and
+> `.layers`/`.raw`. See the 0.9.2 and 0.10.0 entries above for the current platform matrix.
 
 - **The per-cell format (`schema_version` 5 and 6) is experimental and may change.** An archive
   names its codec and schema version in `manifest.json` and a reader raises on either being
@@ -627,6 +676,7 @@ placeholder was uploaded to PyPI in July 2026 to reserve the name and contains n
   (`mudata`) reads belong to that layout, not to the per-cell store.
 - **`.layers` and `.raw` are not stored** by the per-cell layout.
 
+[0.13.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.0
 [0.12.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.12.0
 [0.11.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.11.0
 [0.10.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.10.0

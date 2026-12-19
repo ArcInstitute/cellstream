@@ -81,6 +81,26 @@ def test_float_row_ids_raise(store):
         s.gather_rows(np.array([1.9, 2.9]))
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        np.timedelta64(1, "ns"),
+        np.asarray(np.timedelta64(1, "ns")),  # 0-D
+        np.array([1, 2], dtype="timedelta64[ns]"),
+    ],
+)
+def test_timedelta_row_ids_raise(store, key):
+    s, _ = store
+    with pytest.raises(TypeError, match="integer dtype"):
+        s.gather_rows(key)
+
+
+def test_empty_timedelta_row_ids_select_no_rows(store):
+    """An empty 1-D timedelta64 array selects no rows, like an empty 1-D float array."""
+    s, _ = store
+    assert s.gather_rows(np.array([], dtype="timedelta64[ns]")).shape == (0, 4)
+
+
 def test_scalar_bool_raises(store):
     """gather_rows(True) silently returned row 1 (bool subclasses int). It is now a
     malformed mask -- shape () -- so it gets _normalize_key's mask ValueError."""

@@ -1,8 +1,9 @@
 """Flat, shardless per-cell store — cellstream's ``layout="cell"`` access mode.
 
-A single packed ``.csad`` file of per-cell pfordelta frames + an int64 offset
-index. Delivers O(1) scattered random access, exact per-group subset reads, and
-h5ad-class bulk throughput. Experimental (schema_version 5).
+A single packed ``.csad`` file of per-cell frames + an int64 offset index.
+Delivers O(1) scattered random access, exact per-group subset reads, and
+h5ad-class bulk throughput. Its on-disk format is ``schema_version`` 5 (pfordelta)
+and 6 (zstd), and every release from 0.13.0 on reads both.
 """
 
 from __future__ import annotations

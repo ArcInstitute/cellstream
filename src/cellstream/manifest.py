@@ -86,6 +86,30 @@ def new_edit_token() -> str:
     return uuid.uuid4().hex
 
 
+# The mode is additive metadata (spec section 4.1): older archives have a full header.
+HEADER_KEY = "header"
+HEADER_NO_OBS = "no_obs"
+HEADER_FULL = "full"
+HEADER_MODES = (HEADER_NO_OBS, HEADER_FULL)
+
+
+def check_header_option(value: object) -> str:
+    """Validate a writer's header option before it creates any files or acquires a lock."""
+    if isinstance(value, str) and value in HEADER_MODES:
+        return value
+    raise ValueError(f"header must be 'no_obs' or 'full'; got {value!r}.")
+
+
+def header_mode_of(manifest: dict) -> str:
+    """Read the stored mode, refusing modes this cellstream cannot preserve in an edit."""
+    value = manifest.get(HEADER_KEY, HEADER_FULL)
+    if isinstance(value, str) and value in HEADER_MODES:
+        return value
+    raise IncompatibleSchemaError(
+        f"This cellstream cannot edit header mode {value!r}; nothing was written."
+    )
+
+
 def encode_manifest(manifest: dict[str, Any]) -> bytes:
     """``manifest.json``'s bytes as cellstream writes them: ``json.dumps(manifest, indent=2)``.
     The one serialization of a manifest, shared by :func:`dump_manifest` and the metadata edit

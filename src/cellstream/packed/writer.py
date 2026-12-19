@@ -15,10 +15,13 @@ from pathlib import Path
 
 from cellstream import header as _header
 from cellstream import lock
-from cellstream.errors import ArchiveChangedError, ArchiveExistsError
+from cellstream.errors import ArchiveChangedError, ArchiveExistsError, IncompatibleSchemaError
 from cellstream.manifest import (
     EDIT_TOKEN,
+    HEADER_FULL,
+    HEADER_NO_OBS,
     encode_manifest,
+    header_mode_of,
     load_manifest,
     new_edit_token,
     shard_filename,
@@ -353,12 +356,12 @@ def write_packed_multi(source, dst_file, *, overwrite=False, unsafe_no_lock=Fals
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _adata_header_bytes(header_adata) -> bytes:
+def _adata_header_bytes(header_adata, *, mode: str = HEADER_FULL) -> bytes:
     """Serialize a header AnnData (X empty) to header.h5ad bytes via a temp file."""
     with tempfile.NamedTemporaryFile(suffix=".h5ad", delete=False) as tf:
         tmpname = tf.name
     try:
-        _header.write_header(header_adata, tmpname)
+        _header.write_header(header_adata, tmpname, mode=mode)
         return Path(tmpname).read_bytes()
     finally:
         Path(tmpname).unlink(missing_ok=True)
@@ -421,6 +424,7 @@ def _refuse_group_by_change(pa, group_by, header_obs, new_obs) -> None:
     so a dtype change that keeps every label moves no row and is accepted. They are compared with
     the column as the archive stores it, in EITHER copy: the header's obs, already read, or
     obs.parquet's -- what a reader's obs returns -- read only when the header's does not match.
+    With ``header_obs=None``, only obs.parquet is compared (no_obs, spec section 6.2).
     The two can name the same groups differently in an archive written before obs.parquet recorded
     its categoricals (#345): an integer categorical with a missing value stays categorical in the
     h5ad ('1') but reads back from that parquet as float64 ('1.0'), so an unchanged column must
@@ -436,7 +440,7 @@ def _refuse_group_by_change(pa, group_by, header_obs, new_obs) -> None:
         )
     new = _group_labels(new_obs[group_by])
     copies = {}
-    if group_by in header_obs.columns:
+    if header_obs is not None and group_by in header_obs.columns:
         header = _group_labels(header_obs[group_by])
         if (header == new).all():
             return
@@ -612,7 +616,7 @@ def _relabelled(frame, index):
     return out
 
 
-def _labelled_like_the_archive(slot, values, *, stored, parquet_index, names):
+def _labelled_like_the_archive(slot, values, *, accepted, names):
     """``values`` -- a new obsm / varm / obsp / varp dict -- with every DataFrame checked by its
     labels and relabelled with ``names``, header.h5ad's names as this edit leaves them; any other
     value passes as given.
@@ -622,12 +626,9 @@ def _labelled_like_the_archive(slot, values, *, stored, parquet_index, names):
     labelled in another order -- the caller's input order, on a grouped archive -- was stored on
     the wrong cells (all 240 of them in a probe). Here each label axis -- the index, and a
     pairwise frame's columns -- must equal, in order, the names the archive held BEFORE the edit:
-    ``stored``, header.h5ad's, or on the obs axis obs.parquet's index, which is what
-    ``store.obs.index`` returns and differs from the header's when a writer was handed a
-    non-string index (#338). ``parquet_index`` is a callable, so that index is read at most once
-    per edit: by an obs edit, which needs it anyway, and otherwise only if a frame needs it. On
-    the obs axis ``names`` holds the same labels as ``stored``: an edit renames neither copy of
-    obs, each keeping its own index (#355). On the var axis they can differ, as a var edit's index
+    ``accepted`` checks those label sets (spec section 6.2 for no_obs). The full-mode caller
+    accepts the header's names or, on the obs axis, obs.parquet's index, read lazily at most once
+    per edit. On the var axis ``names`` can differ from the stored names, as a var edit's index
     check is ``Index.equals``: a float NaN passes for a missing gene name, which AnnData then
     stores as the string "nan" (pandas 2; codex). Relabelling with ``names``, the Index the edited
     header holds, lets AnnData's own check pass. A plain array has no labels to check.
@@ -640,19 +641,173 @@ def _labelled_like_the_archive(slot, values, *, stored, parquet_index, names):
         if isinstance(value, pd.DataFrame):
             for axis in axes:
                 labels = getattr(value, axis)
-                if not _same_labels(labels, stored):
-                    other = parquet_index() if parquet_index is not None else None
-                    if other is None or not _same_labels(labels, other):
-                        raise ValueError(
-                            f"{slot}[{key!r}]: the DataFrame's {axis} does not match the "
-                            f"archive's {'obs' if slot in ('obsm', 'obsp') else 'var'} names; rows "
-                            "must be in the archive's storage order (we don't reorder cells or "
-                            "genes)."
-                        )
+                if not accepted(labels):
+                    raise ValueError(
+                        f"{slot}[{key!r}]: the DataFrame's {axis} does not match the "
+                        f"archive's {'obs' if slot in ('obsm', 'obsp') else 'var'} names; rows "
+                        "must be in the archive's storage order (we don't reorder cells or "
+                        "genes)."
+                    )
                 if not (labels.dtype == names.dtype and labels.equals(names)):
                     value = value.set_axis(names, axis=axis)
         out[key] = value
     return out
+
+
+def _stored_cell_names(pa, header_names, parquet_index):
+    """The stored names, unless they are a placeholder (spec section 6.2)."""
+    import h5py
+    import numpy as np
+    import pandas as pd
+
+    with pa._member_window("header.h5ad") as window, h5py.File(window, "r") as f:
+        obs = f["obs"]
+        index = obs[obs.attrs["_index"]]
+        if isinstance(index, h5py.Dataset) and np.issubdtype(index.dtype, np.integer):
+            return None
+    # Older editors stringify the placeholder. Different string dtypes still name the same
+    # cells, so Index.equals would misclassify it (spec section 6.2).
+    if _same_labels(header_names, pd.Index([str(i) for i in range(len(header_names))])):
+        try:
+            if _same_labels(pd.Index(parquet_index.astype(str)), header_names):
+                return header_names
+        except Exception:
+            pass
+        return None
+    return header_names
+
+
+def _anndata_obs_names(parquet_index):
+    """Name the cells as AnnData does, or raise its conversion error (spec section 6.2)."""
+    import warnings
+
+    import anndata as ad
+    import pandas as pd
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore", message="Transforming to str index", category=ad.ImplicitModificationWarning
+        )
+        return ad.AnnData(obs=pd.DataFrame(index=parquet_index)).obs_names
+
+
+def _relabel_frames(values, names):
+    """Relabel carried-over obsm frames by position, including an old editor's placeholders."""
+    import pandas as pd
+
+    return {
+        key: value.set_axis(names, axis=0) if isinstance(value, pd.DataFrame) else value
+        for key, value in values.items()
+    }
+
+
+def _updated_no_obs_header(
+    pa, stored, parquet_index, *, new_obs, new_var, new_uns, new_obsm, new_varm, new_obsp, new_varp
+):
+    """Validate a no_obs edit and build its header and optional parquet obs (spec section 6)."""
+    import anndata as ad
+    import pandas as pd
+    import scipy.sparse as sp
+
+    cell_names = _stored_cell_names(pa, stored.obs_names, parquet_index)
+
+    @functools.cache
+    def converted_names():
+        # Cache failures too: the third label set is lazy, and needing names later must report
+        # the same anndata error without trying to convert again (spec sections 6.2 and 6.4).
+        try:
+            return _anndata_obs_names(parquet_index), None
+        except Exception as exc:
+            return None, exc
+
+    def accepted(labels):
+        if _same_labels(labels, parquet_index):
+            return True
+        if cell_names is not None and _same_labels(labels, cell_names):
+            return True
+        names, _ = converted_names()
+        return names is not None and _same_labels(labels, names)
+
+    parquet_obs = None
+    if new_obs is not None:
+        if len(new_obs) != stored.n_obs:
+            raise ValueError(
+                f"new_obs has {len(new_obs)} rows but archive has n_obs={stored.n_obs}"
+            )
+        if not accepted(new_obs.index):
+            raise ValueError(
+                "new_obs index does not match the archive's obs index; "
+                "obs row order must be preserved (we don't reorder cells)."
+            )
+        parquet_obs = _relabelled(new_obs, parquet_index)
+        if pa.manifest.get("group_by") is not None:
+            _refuse_group_by_change(pa, pa.manifest["group_by"], None, new_obs)
+    if new_var is not None:
+        if len(new_var) != stored.n_vars:
+            raise ValueError(
+                f"new_var has {len(new_var)} rows but archive has n_vars={stored.n_vars}"
+            )
+        if not new_var.index.equals(stored.var.index):
+            raise ValueError(
+                "new_var index does not match the archive's var index; "
+                "var order must be preserved (we don't reorder genes)."
+            )
+
+    obsm = stored.obsm if new_obsm is None else new_obsm
+    needs_frame_names = any(isinstance(value, pd.DataFrame) for value in obsm.values())
+    index_column = (
+        new_obs is not None
+        and parquet_index.name is not None
+        and parquet_index.name in new_obs.columns
+    )
+    header_names = cell_names
+    if header_names is None:
+        if needs_frame_names or index_column:
+            header_names, error = converted_names()
+            if error is not None:
+                if needs_frame_names:
+                    message = (
+                        "cannot name the cells for header.h5ad's obsm DataFrames; "
+                        "nothing was written"
+                    )
+                else:
+                    message = (
+                        f"cannot check column {parquet_index.name!r} against the cell names; "
+                        "nothing was written"
+                    )
+                raise ValueError(message) from error
+        else:
+            header_names = pd.Index([str(i) for i in range(stored.n_obs)])
+    # The index's name selects its HDF5 key, even when its labels are placeholders. Keeping it
+    # reproduces full-mode validation of overlapping column paths (spec section 6.4).
+    header_names = header_names.rename(parquet_index.name)
+    obs = (
+        _relabelled(new_obs, header_names)
+        if new_obs is not None
+        else pd.DataFrame(index=header_names)
+    )
+    h = ad.AnnData(
+        X=sp.csr_matrix((stored.n_obs, stored.n_vars), dtype="float32"),
+        obs=obs,
+        var=stored.var if new_var is None else new_var,
+        uns=dict(stored.uns if new_uns is None else new_uns),
+    )
+
+    def labelled(slot, values):
+        if slot in ("obsm", "obsp"):
+            predicate, names = accepted, header_names
+        else:
+            # The var axis keeps today's check; cell names have no role here (spec section 6.4).
+            predicate, names = lambda labels: _same_labels(labels, stored.var_names), h.var_names
+        return _labelled_like_the_archive(slot, values, accepted=predicate, names=names)
+
+    # Carried-over frames already have storage order; an old editor may have labelled them
+    # with placeholder strings, which the next edit repairs by position (spec section 6.4).
+    h.obsm = _relabel_frames(obsm, header_names) if new_obsm is None else labelled("obsm", new_obsm)
+    h.varm = dict(stored.varm) if new_varm is None else labelled("varm", new_varm)
+    h.obsp = dict(stored.obsp) if new_obsp is None else labelled("obsp", new_obsp)
+    h.varp = dict(stored.varp) if new_varp is None else labelled("varp", new_varp)
+    return h, parquet_obs
 
 
 def _update_metadata_packed(
@@ -718,6 +873,7 @@ def _update_metadata_packed(
                     "edited it, or it was written again at this path. Reopen it and redo the "
                     "edit; nothing was written."
                 )
+        mode = header_mode_of(pa.manifest) if is_cell else HEADER_FULL
         # Fail before the tail rewrite. The rewrite below keeps the members stored below
         # shard_region_end and re-emits a FIXED list of four metadata blobs BY NAME, so any other
         # member is dropped when the tail is truncated -- and the .tailbak that could restore it
@@ -755,97 +911,129 @@ def _update_metadata_packed(
         header_adata = pa.header_adata()
         # What the archive names its cells and genes before this edit, for the DataFrame checks
         # below (_labelled_like_the_archive); obs.parquet's index is read at most once per edit,
-        # under this lock: by an obs edit, which keeps it, and otherwise only if a check needs it.
+        # under this lock. A no_obs edit needs it to classify the header's names (spec section
+        # 6.2); a full edit reads it for obs, and otherwise only if a label check needs it.
         stored_obs_names, stored_var_names = header_adata.obs_names, header_adata.var_names
         parquet_obs_index = functools.cache(
             lambda: _parquet_obs_index(pa) if pa.has_member("obs.parquet") else None
         )
-        if new_obs is not None:
-            if len(new_obs) != header_adata.n_obs:
-                raise ValueError(
-                    f"new_obs has {len(new_obs)} rows but archive has n_obs={header_adata.n_obs}"
+        if mode == HEADER_NO_OBS:
+            # A no_obs header holds no obs, so obs.parquet is the archive's only copy of it and
+            # of the cell names: without it there is nothing to check labels against or to
+            # carry over. The full path falls back to the header's copy; this one refuses,
+            # before writing anything (Gemini).
+            if parquet_obs_index() is None:
+                raise IncompatibleSchemaError(
+                    f"{file}: corrupt cell archive -- obs.parquet is missing, and its header "
+                    "(header='no_obs') holds no obs to fall back on; nothing was written."
                 )
-            # Match the directory update path: the index (obs_names / row order)
-            # must be preserved — we don't reorder cells, and reordering would
-            # misalign obs with the stored X rows.
-            #
-            # Exactly, against either index the archive stores: the header's obs_names, or
-            # obs.parquet's -- what a reader's obs returns. They differ when a writer was handed a
-            # non-string index: anndata stringifies the header's names, while obs.parquet keeps
-            # the index as given (the push writer stores a default integer index as int64), so
-            # `store.obs` plus a column matched neither until it was compared with obs.parquet's
-            # (#338). _same_labels, never Index.equals: equals takes an int64 index beside a
-            # float64 one as float64, so a float index passed as aligned -- renaming every cell
-            # ('0' -> '0.0') -- and above 2**53, where float64 cannot hold every id, a swap of two
-            # rows whose ids round to one float was stored against the wrong X rows (#355). Never a
-            # string cast of both either: it makes the label "nan" equal to a missing label, which
-            # let a swap of those two rows through. (codex.)
-            header_index = header_adata.obs.index
-            parquet_index = parquet_obs_index()
-            if not _same_labels(new_obs.index, header_index) and not (
-                parquet_index is not None and _same_labels(new_obs.index, parquet_index)
-            ):
-                raise ValueError(
-                    "new_obs index does not match the archive's obs index; "
-                    "obs row order must be preserved (we don't reorder cells)."
-                )
-            # Keep the archive's own names, in each copy: header.h5ad's obs is labelled with the
-            # header's names and obs.parquet with its own index, whichever of the two the new
-            # index matched. A float index that matched only because 0.0 == 0 would otherwise be
-            # written straight through -- renaming the cells and making obs.parquet's index
-            # float64 (#355) -- and labelling both copies with the matched one wrote that copy's
-            # names into the other: an obs carrying only the header's string names, such as
-            # cellstream.read_h5ad's, rewrote a push archive's int64 obs.parquet index as
-            # strings. As #353 does for the annotation frames. Each copy is shallow -- its columns
-            # shared, not copied -- and holds the stored index object itself.
-            header_obs = _relabelled(new_obs, header_index)
-            parquet_obs = (
-                header_obs if parquet_index is None else _relabelled(new_obs, parquet_index)
+            header_adata, parquet_obs = _updated_no_obs_header(
+                pa,
+                header_adata,
+                parquet_obs_index(),
+                new_obs=new_obs,
+                new_var=new_var,
+                new_uns=new_uns,
+                new_obsm=new_obsm,
+                new_varm=new_varm,
+                new_obsp=new_obsp,
+                new_varp=new_varp,
             )
-            # After the index check, so the stored and new rows line up.
-            if pa.manifest.get("group_by") is not None:
-                _refuse_group_by_change(pa, pa.manifest["group_by"], header_adata.obs, new_obs)
-            header_adata.obs = header_obs
-        if new_var is not None:
-            if len(new_var) != header_adata.n_vars:
-                raise ValueError(
-                    f"new_var has {len(new_var)} rows but archive has n_vars={header_adata.n_vars}"
+        else:
+            if new_obs is not None:
+                if len(new_obs) != header_adata.n_obs:
+                    raise ValueError(
+                        f"new_obs has {len(new_obs)} rows "
+                        f"but archive has n_obs={header_adata.n_obs}"
+                    )
+                # Match the directory update path: the index (obs_names / row order)
+                # must be preserved — we don't reorder cells, and reordering would
+                # misalign obs with the stored X rows.
+                #
+                # Exactly, against either index the archive stores: the header's obs_names, or
+                # obs.parquet's -- what a reader's obs returns. They differ when a writer was handed
+                # a non-string index: anndata stringifies the header's names, while obs.parquet
+                # keeps the index as given (the push writer stores a default integer index as
+                # int64), so `store.obs` plus a column matched neither until it was compared with
+                # obs.parquet's (#338). _same_labels, never Index.equals: equals takes an int64
+                # index beside a float64 one as float64, so a float index passed as aligned --
+                # renaming every cell ('0' -> '0.0') -- and above 2**53, where float64 cannot hold
+                # every id, a swap of two rows whose ids round to one float was stored against the
+                # wrong X rows (#355). Never a string cast of both either: it makes the label "nan"
+                # equal to a missing label, which let a swap of those two rows through. (codex.)
+                header_index = header_adata.obs.index
+                parquet_index = parquet_obs_index()
+                if not _same_labels(new_obs.index, header_index) and not (
+                    parquet_index is not None and _same_labels(new_obs.index, parquet_index)
+                ):
+                    raise ValueError(
+                        "new_obs index does not match the archive's obs index; "
+                        "obs row order must be preserved (we don't reorder cells)."
+                    )
+                # Keep the archive's own names, in each copy: header.h5ad's obs is labelled with the
+                # header's names and obs.parquet with its own index, whichever of the two the new
+                # index matched. A float index that matched only because 0.0 == 0 would otherwise be
+                # written straight through -- renaming the cells and making obs.parquet's index
+                # float64 (#355) -- and labelling both copies with the matched one wrote that copy's
+                # names into the other: an obs carrying only the header's string names, such as
+                # cellstream.read_h5ad's, rewrote a push archive's int64 obs.parquet index as
+                # strings. As #353 does for the annotation frames. Each copy is shallow -- its
+                # columns shared, not copied -- and holds the stored index object itself.
+                header_obs = _relabelled(new_obs, header_index)
+                parquet_obs = (
+                    header_obs if parquet_index is None else _relabelled(new_obs, parquet_index)
                 )
-            if not new_var.index.equals(header_adata.var.index):
-                raise ValueError(
-                    "new_var index does not match the archive's var index; "
-                    "var order must be preserved (we don't reorder genes)."
-                )
-            header_adata.var = new_var
+                # After the index check, so the stored and new rows line up.
+                if pa.manifest.get("group_by") is not None:
+                    _refuse_group_by_change(pa, pa.manifest["group_by"], header_adata.obs, new_obs)
+                header_adata.obs = header_obs
+            if new_var is not None:
+                if len(new_var) != header_adata.n_vars:
+                    raise ValueError(
+                        f"new_var has {len(new_var)} rows "
+                        f"but archive has n_vars={header_adata.n_vars}"
+                    )
+                if not new_var.index.equals(header_adata.var.index):
+                    raise ValueError(
+                        "new_var index does not match the archive's var index; "
+                        "var order must be preserved (we don't reorder genes)."
+                    )
+                header_adata.var = new_var
 
-        # uns/obsm/varm/obsp/varp live only in header.h5ad, which this tail rewrite regenerates
-        # from header_adata -- so replacing them touches neither X nor obs.parquet. Assigned
-        # through AnnData, whose own alignment check rejects an obsm/obsp with the wrong n_obs
-        # (or varm/varp with the wrong n_vars); no separate shape guard here (#349). A DataFrame's
-        # labels are checked first, which AnnData does only in part (_labelled_like_the_archive).
-        def labelled(slot, values):
-            if slot in ("obsm", "obsp"):
-                stored, parquet_index, names = (
-                    stored_obs_names,
-                    parquet_obs_index,
-                    header_adata.obs_names,
-                )
-            else:
-                stored, parquet_index, names = stored_var_names, None, header_adata.var_names
-            return _labelled_like_the_archive(
-                slot, values, stored=stored, parquet_index=parquet_index, names=names
-            )
+            # uns/obsm/varm/obsp/varp live only in header.h5ad, which this tail rewrite regenerates
+            # from header_adata -- so replacing them touches neither X nor obs.parquet. Assigned
+            # through AnnData, whose own alignment check rejects an obsm/obsp with the wrong n_obs
+            # (or varm/varp with the wrong n_vars); no separate shape guard here (#349). A
+            # DataFrame's labels are checked first, which AnnData does only in part
+            # (_labelled_like_the_archive).
+            def labelled(slot, values):
+                if slot in ("obsm", "obsp"):
+                    stored, parquet_index, names = (
+                        stored_obs_names,
+                        parquet_obs_index,
+                        header_adata.obs_names,
+                    )
+                else:
+                    stored, parquet_index, names = stored_var_names, None, header_adata.var_names
 
-        if new_uns is not None:
-            header_adata.uns = dict(new_uns)
-        if new_obsm is not None:
-            header_adata.obsm = labelled("obsm", new_obsm)
-        if new_varm is not None:
-            header_adata.varm = labelled("varm", new_varm)
-        if new_obsp is not None:
-            header_adata.obsp = labelled("obsp", new_obsp)
-        if new_varp is not None:
-            header_adata.varp = labelled("varp", new_varp)
+                def accepted(labels):
+                    if _same_labels(labels, stored):
+                        return True
+                    other = parquet_index() if parquet_index is not None else None
+                    return other is not None and _same_labels(labels, other)
+
+                return _labelled_like_the_archive(slot, values, accepted=accepted, names=names)
+
+            if new_uns is not None:
+                header_adata.uns = dict(new_uns)
+            if new_obsm is not None:
+                header_adata.obsm = labelled("obsm", new_obsm)
+            if new_varm is not None:
+                header_adata.varm = labelled("varm", new_varm)
+            if new_obsp is not None:
+                header_adata.obsp = labelled("obsp", new_obsp)
+            if new_varp is not None:
+                header_adata.varp = labelled("varp", new_varp)
 
         # Every member below sre keeps its footer entry: the truncation never touches its bytes.
         # That is v2 shards, and a cell archive's x_payload / x_offsets / x_indptr -- which the
@@ -878,7 +1066,7 @@ def _update_metadata_packed(
             new_token = None
             manifest_blob = pa.member_bytes("manifest.json")
         metadata_blobs = [
-            ("header.h5ad", "header", _adata_header_bytes(header_adata)),
+            ("header.h5ad", "header", _adata_header_bytes(header_adata, mode=mode)),
             ("obs.parquet", "obs", obs_blob),
             ("manifest.json", "manifest", manifest_blob),
         ]
@@ -919,6 +1107,12 @@ def update_obs_packed(
 ):
     """Replace a packed archive's ``obs`` in place, keeping its rows in order: only the metadata
     tail is rewritten (docs/format.md section 2.4).
+
+    A cell archive keeps its header mode. In ``no_obs`` mode labels are checked against
+    obs.parquet's index, stored cell names when present, then anndata's string form of the index;
+    a placeholder is not a cell name. The group_by guard uses obs.parquet only. The new columns
+    are validated by the header write but are stored only in obs.parquet. An unknown mode raises
+    :class:`~cellstream.errors.IncompatibleSchemaError` after the token check, without writing.
 
     Every edit of a cell archive replaces ``manifest.json``'s edit token, and returns the new one;
     a shard-layout archive keeps no token, and its edit returns None (#354).
@@ -970,6 +1164,12 @@ def update_header_packed(
     varp frame's columns -- are not the stored names in that order. A plain array carries no
     labels, so one in another order is stored on the wrong cells, silently.
 
+    The header mode and cell-label rules of :func:`update_obs_packed` apply. In ``no_obs`` mode
+    an obsm DataFrame requires cell names in the header; removing the last one restores the
+    placeholder. Carried-over frames are relabelled by position, repairing an older editor's
+    placeholder labels when anndata can build names; explicitly passed frames must pass the
+    label checks. Var-axis checks are unchanged.
+
     The edit token, ``expected_token`` and the return value are as for :func:`update_obs_packed`:
     without ``expected_token`` nothing is compared.
     """
@@ -994,7 +1194,8 @@ def update_var_packed(
 ):
     """Replace a packed archive's ``var`` in place, keeping its features in order. The edit token,
     ``expected_token`` and the return value are as for :func:`update_obs_packed`: without
-    ``expected_token`` nothing is compared."""
+    ``expected_token`` nothing is compared. The header mode is preserved, and an unknown mode
+    is refused before writing, as for :func:`update_obs_packed`."""
     return _update_metadata_packed(
         file,
         op="update_var",

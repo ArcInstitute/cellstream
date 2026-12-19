@@ -173,6 +173,7 @@ def test_one_pass_pack_rejects_corrupt_in_offsets_before_writing(
                 [src],
                 np.asarray(in_offsets, dtype=np.int64),
                 np.array([3, 2], dtype=np.int64),
+                header_mode="full",
                 obs=obs,
                 var=a.var,
                 uns={},

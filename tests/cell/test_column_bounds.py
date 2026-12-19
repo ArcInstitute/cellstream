@@ -23,8 +23,6 @@ A smaller n_vars would put 4464 out of range and the pre-existing scan would cat
 
 from __future__ import annotations
 
-import warnings
-
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -302,10 +300,8 @@ def _adata_with_column(col):
 
 
 def _write_facade(out, source, **kw):
-    """cellstream.write_sharded(layout='cell'), with the experimental-format warning suppressed."""
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        cellstream.write_sharded(source, out, layout="cell", overwrite=True, **kw)
+    """cellstream.write_sharded(layout='cell'), the public facade over write_cell_archive."""
+    cellstream.write_sharded(source, out, layout="cell", overwrite=True, **kw)
     return out
 
 

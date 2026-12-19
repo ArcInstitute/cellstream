@@ -150,7 +150,8 @@ def test_repr_bytes_read_do_not_scale_with_n_obs(tmp_path, monkeypatch):
         a.obs["barcode"] = [
             f"CELL{i:07d}" for i in range(n_obs)
         ]  # a column that does not compress away
-        st = open_cell(_write(tmp_path, f"n{n_obs}.csad", a))
+        # Keep the deliberately large obs copy that makes the I/O ratio meaningful.
+        st = open_cell(_write(tmp_path, f"n{n_obs}.csad", a, header="full"))
         members = {m["name"]: m["length"] for m in st._packed.members}
         counted["bytes"] = 0
         repr(st)

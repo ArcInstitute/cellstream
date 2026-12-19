@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import warnings
+
 import numpy as np
 import pytest
 
@@ -10,10 +13,32 @@ from cellstream.write import write_sharded
 from tests.cell.conftest import make_cell_adata
 
 
+@contextlib.contextmanager
+def _no_experimental_warning():
+    """layout='cell' is no longer experimental: a write must not warn that it is.
+
+    Records the block's warnings rather than turning them into errors, so a dependency's own
+    warning (anndata's or pandas', which vary by version) cannot fail the test. The others are
+    emitted again afterwards, also when the block raises, as pytest.warns does with warnings it
+    does not match, so they still reach pytest's warnings summary.
+    """
+    caught = []
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            yield
+    finally:
+        for w in caught:
+            if "experimental" not in str(w.message).lower():
+                warnings.warn_explicit(w.message, w.category, w.filename, w.lineno, source=w.source)
+    said = [str(w.message) for w in caught if "experimental" in str(w.message).lower()]
+    assert said == []
+
+
 def test_write_sharded_cell_end_to_end(tmp_path):
     a = make_cell_adata()
     out = tmp_path / "cell.shad"
-    with pytest.warns(UserWarning, match="experimental"):
+    with _no_experimental_warning():
         write_sharded(a, out, layout="cell")  # ungrouped: storage order == input order
     store = cellstream.open(out)
     ref = a.X.tocsr()
@@ -33,7 +58,7 @@ def test_write_sharded_cell_grouped_passes_through(tmp_path):
     # param pass-through rather than input-order addressing.)
     a = make_cell_adata()
     out = tmp_path / "cellg.shad"
-    with pytest.warns(UserWarning, match="experimental"):
+    with _no_experimental_warning():
         write_sharded(a, out, layout="cell", group_by="target_gene", reference=["t00"])
     store = cellstream.open(out)
     assert set(store.group_labels()) == set(np.unique(a.obs["target_gene"].to_numpy()))
@@ -72,7 +97,7 @@ def test_cell_flags_pass_through(tmp_path):
     from cellstream.packed.reader import PackedArchive
 
     out = tmp_path / "c.shad"
-    with pytest.warns(UserWarning, match="experimental"):
+    with _no_experimental_warning():
         write_sharded(make_cell_adata(), out, layout="cell", payload_checksum=True)
     man = PackedArchive(out).manifest
     assert man["payload_sha256"] is not None
@@ -97,7 +122,7 @@ def test_write_sharded_streams_a_path_source(tmp_path):
     a.write_h5ad(src)
     mat, stream = tmp_path / "m.shad", tmp_path / "s.shad"
     write_cell_archive(a, mat, group_by="target_gene")
-    with pytest.warns(UserWarning, match="experimental"):
+    with _no_experimental_warning():
         cellstream.write_sharded(src, stream, layout="cell", group_by="target_gene", block_size=11)
     assert_archives_equivalent(mat, stream)
 

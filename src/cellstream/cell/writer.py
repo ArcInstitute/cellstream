@@ -27,10 +27,17 @@ import numpy as np
 import scipy.sparse as sp
 
 from cellstream import __version__ as _cellstream_version
-from cellstream import grouping, header
+from cellstream import grouping
+from cellstream import header as _header
 from cellstream import lock as _lock
 from cellstream.errors import ArchiveExistsError, NonIntegerCountsError
-from cellstream.manifest import EDIT_TOKEN, dump_manifest, new_edit_token
+from cellstream.manifest import (
+    EDIT_TOKEN,
+    HEADER_KEY,
+    check_header_option,
+    dump_manifest,
+    new_edit_token,
+)
 from cellstream.narrow import (
     _fold_block_uint_max,
     _uint_dtype_from_max,
@@ -1235,6 +1242,7 @@ def _encode_cell_source(
 
 def _build_cell_manifest(
     *,
+    header_mode: str,
     schema_version,
     codec,
     n_obs,
@@ -1276,6 +1284,7 @@ def _build_cell_manifest(
         "sort_order": sort_order,
         "payload_sha256": payload_sha256,
         "indices_canonical": bool(indices_canonical),
+        HEADER_KEY: header_mode,
         "writer_fingerprint": {"cellstream_version": _cellstream_version, "writer_kind": "cell"},
         "created_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         EDIT_TOKEN: new_edit_token(),
@@ -1285,6 +1294,7 @@ def _build_cell_manifest(
 def _write_cell_metadata_files(
     tmpd,
     *,
+    header_mode: str,
     obs_storage,
     var,
     uns,
@@ -1301,7 +1311,7 @@ def _write_cell_metadata_files(
     stored in header.h5ad. The push writer (CellArchiveWriter) passes none, and so does concat with
     annotations="drop" -> empty/None is byte-identical to omitting them, so those writes store
     X/obs/var/uns only."""
-    header.write_obs_parquet(obs_storage, tmpd / fmt.OBS)
+    _header.write_obs_parquet(obs_storage, tmpd / fmt.OBS)
     hdr = ad.AnnData(
         X=sp.csr_matrix((n_obs, n_vars), dtype="float32"),
         obs=obs_storage,
@@ -1314,7 +1324,7 @@ def _write_cell_metadata_files(
         hdr.obsp[k] = v
     for k, v in (varp or {}).items():
         hdr.varp[k] = v
-    header.write_header(hdr, tmpd / fmt.HEADER)
+    _header.write_header(hdr, tmpd / fmt.HEADER, mode=header_mode)
     if groups_record is not None:
         (tmpd / fmt.GROUPS).write_text(json.dumps(groups_record))
 
@@ -1322,6 +1332,7 @@ def _write_cell_metadata_files(
 def _write_cell_members_and_pack(
     tmpd,
     *,
+    header_mode: str,
     obs_storage,
     var,
     uns,
@@ -1338,6 +1349,7 @@ def _write_cell_members_and_pack(
     Assumes tmpd already holds x_payload / x_offsets / x_indptr. pack() is atomic (tmp->rename)."""
     _write_cell_metadata_files(
         tmpd,
+        header_mode=header_mode,
         obs_storage=obs_storage,
         var=var,
         uns=uns,
@@ -1359,6 +1371,7 @@ def _pack_cell_from_sources(
     in_offsets,
     row_nnz,
     *,
+    header_mode: str,
     obs,
     var,
     uns,
@@ -1421,11 +1434,12 @@ def _pack_cell_from_sources(
     # is_identity is strictly stronger than write_cell_archive's `groups_record is None` (#240): it
     # also skips the no-op reindex when a GROUPED write resolves to the identity perm.
     # permute_cell_axis_fields(_, _, None) returns shallow dict copies -> byte-identical output.
-    obsm_perm, obsp_perm = header.permute_cell_axis_fields(
+    obsm_perm, obsp_perm = _header.permute_cell_axis_fields(
         obsm or {}, obsp or {}, None if is_identity else perm
     )
     _write_cell_metadata_files(
         tmpd,
+        header_mode=header_mode,
         obs_storage=obs.iloc[perm].copy(),
         var=var,
         uns=uns,
@@ -1478,6 +1492,7 @@ def _pack_cell_from_sources(
         )
         pw.add_bytes(indptr_name, indptr_role, memoryview(np.ascontiguousarray(indptr)).cast("B"))
         manifest = _build_cell_manifest(
+            header_mode=header_mode,
             schema_version=codec_meta["schema_version"],
             codec=codec_meta["codec"],
             n_obs=n,
@@ -1517,6 +1532,7 @@ def write_cell_archive(
     unsafe_no_lock: bool = False,
     block_size: int | None = None,
     tmp_dir: str | Path | None = None,
+    header: str = "no_obs",
 ) -> None:
     """Write a cell source to a layout=cell ``.csad`` file.
 
@@ -1578,7 +1594,13 @@ def write_cell_archive(
         staging of a process that was killed. If ``out_path.parent`` is itself published or
         listed as output, point ``tmp_dir`` somewhere else to keep such leftovers out of it
         (ArcInstitute/cellstream#2).
+    header
+        ``"no_obs"`` (default) stores no obs columns in ``header.h5ad``, with a compressed
+        integer placeholder index (cell names instead when obsm holds a DataFrame) and
+        empty CSR X. ``"full"`` keeps obs columns and cell names in ``header.h5ad``.
+        Cell metadata remains in ``obs.parquet``; the mode is recorded in ``manifest.json``.
     """
+    header_mode = check_header_option(header)
     out_path = Path(out_path)
     if out_path.exists() and not overwrite:
         raise ArchiveExistsError(f"{out_path} already exists. Pass overwrite=True.")
@@ -1718,10 +1740,11 @@ def write_cell_archive(
                 # (obsp[perm,:][:,perm] reproduces the input). Pass None so permute_cell_axis_fields
                 # short-circuits to shallow dict copies -- byte-identical output, zero reindex. (#240)
                 cell_perm = None if groups_record is None else perm
-                obsm_perm, obsp_perm = header.permute_cell_axis_fields(
+                obsm_perm, obsp_perm = _header.permute_cell_axis_fields(
                     source.obsm, source.obsp, cell_perm
                 )
                 manifest = _build_cell_manifest(
+                    header_mode=header_mode,
                     schema_version=schema_version,
                     codec=resolved_codec,
                     n_obs=n_obs,
@@ -1740,6 +1763,7 @@ def write_cell_archive(
                 )
                 _write_cell_members_and_pack(
                     tmpd,
+                    header_mode=header_mode,
                     obs_storage=obs_perm,
                     var=source.var.copy(),
                     uns=source.uns,

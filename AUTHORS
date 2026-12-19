@@ -46,6 +46,11 @@ Tiffany Chu (@tiffanyformosa)
     0.11.0 — `repr()` for `CellStore` and `AnnDataView`, from her pull request #336, taken with
     review changes as #337.
 
+Ziyan Zhuang (@ZiyanZhuang)
+    0.13.0 — NumPy `timedelta64` durations are no longer read as row ids, in
+    ArcInstitute/cellstream#5. NumPy counts `timedelta64` as an integer type, so
+    `CellStore.gather_rows` and a shard archive's selectors took a duration of 1 ns as row 1.
+
 
 Reviewed, reported and diagnosed
 --------------------------------

@@ -555,8 +555,12 @@ class PackedArchive:
         internally (VERIFIED on anndata 0.12.16 / h5py 3.16.0); it does NOT
         accept an already-open ``h5py.File`` (raises TypeError). Falls back to a
         temp-file extraction if the file-like path fails on an older anndata.
+
+        A ``no_obs`` header may hold placeholder obs names, read silently here. Cell
+        metadata and names must come from obs.parquet, never from that placeholder.
         """
         import mmap
+        import warnings
 
         import anndata as ad
 
@@ -567,7 +571,13 @@ class PackedArchive:
         try:
             mm = mmap.mmap(fh.fileno(), 0, prot=mmap.PROT_READ)
             try:
-                return ad.read_h5ad(_MmapWindow(mm, m["offset"], m["length"]))
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="Transforming to str index",
+                        category=ad.ImplicitModificationWarning,
+                    )
+                    return ad.read_h5ad(_MmapWindow(mm, m["offset"], m["length"]))
             except (OSError, ValueError, TypeError):
                 import tempfile
 
@@ -591,7 +601,13 @@ class PackedArchive:
                                 ) from None
                             tf.write(chunk)
                             remaining -= len(chunk)
-                    return ad.read_h5ad(tmpname)
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message="Transforming to str index",
+                            category=ad.ImplicitModificationWarning,
+                        )
+                        return ad.read_h5ad(tmpname)
                 finally:
                     if tmpname is not None:
                         # Suppress unlink errors: a raise in finally would discard the
