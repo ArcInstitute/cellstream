@@ -3,10 +3,11 @@ schema_version 5 and 6 (docs/format.md section 11), so it MUST read these commit
 
 tests/cell/golden/ holds two archives per writing release: pfordelta integer counts, grouped
 with a reference group (schema_version 5), and zstd float32 values, ungrouped (schema_version 6).
-They were written by 0.9.1 and 0.12.0 from PyPI, and by the 0.13.0 release branch with its
-header="no_obs" default. Older manifests lack keys newer writers add: 0.9.1 has no edit_token,
-and neither 0.9.1 nor 0.12.0 records a header mode. The test reads the COMMITTED bytes and never
-regenerates them; expected.json holds what every archive must decode to.
+They were written by 0.9.1 and 0.12.0 from PyPI, by the 0.13.0 release branch with its
+header="no_obs" default, and by the 0.13.1 branch, whose header.h5ad is gzip-compressed. Older
+manifests lack keys newer writers add: 0.9.1 has no edit_token, and neither 0.9.1 nor 0.12.0
+records a header mode. The test reads the COMMITTED bytes and never regenerates them;
+expected.json holds what every archive must decode to.
 
 A failure here means a change stopped reading archives an earlier release wrote: fix the reader,
 not the fixtures. To cover another release, add its pair with golden/generate_cell_golden.py.
@@ -34,12 +35,43 @@ FIXTURES = [
     ("0.12.0-zstd-plain.csad", 6, "zstd", False, "full"),
     ("0.13.0-pfordelta-grouped.csad", 5, "pfordelta", True, "no_obs"),
     ("0.13.0-zstd-plain.csad", 6, "zstd", False, "no_obs"),
+    ("0.13.1-pfordelta-grouped.csad", 5, "pfordelta", True, "no_obs"),
+    ("0.13.1-zstd-plain.csad", 6, "zstd", False, "no_obs"),
 ]
+
+# The sets whose header.h5ad deflates every non-scalar dataset (docs/format.md section 7).
+GZIP_HEADERS = {"0.13.1-pfordelta-grouped.csad", "0.13.1-zstd-plain.csad"}
 
 
 def test_every_committed_archive_is_listed():
     """A pair added to golden/ without a FIXTURES entry would never be read."""
     assert sorted(p.name for p in GOLDEN.glob("*.csad")) == sorted(f[0] for f in FIXTURES)
+
+
+@pytest.mark.parametrize("name", [f[0] for f in FIXTURES])
+def test_the_headers_are_in_the_form_named(name):
+    """So that the reads below cover both: the 0.13.1 sets gzip every header dataset, and the
+    earlier ones leave var uncompressed."""
+    import io
+
+    import h5py
+
+    from cellstream.packed.reader import PackedArchive
+
+    found = {}
+    with h5py.File(io.BytesIO(PackedArchive(GOLDEN / name).member_bytes("header.h5ad")), "r") as f:
+        f.visititems(
+            lambda key, obj: (
+                found.__setitem__(key, obj.compression)
+                if isinstance(obj, h5py.Dataset) and obj.shape not in (None, ())
+                else None
+            )
+        )
+    assert "var/symbol" in found
+    if name in GZIP_HEADERS:
+        assert set(found.values()) == {"gzip"}, found
+    else:
+        assert found["var/symbol"] is None and found["var/_index"] is None, found
 
 
 def test_the_content_reaches_the_block_decoder():

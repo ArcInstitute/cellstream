@@ -332,3 +332,81 @@ def test_plain_anndata_reads_a_no_obs_header(tmp_path):
     assert h.n_obs == a.n_obs
     assert h.obs.shape == (a.n_obs, 0)
     pd.testing.assert_frame_equal(h.var, a.var)
+
+
+def _header_filters(path):
+    """{dataset name: (compression, shuffle)} for the datasets of an archive's header.h5ad that
+    can take a filter: not a scalar, and not a null dataset (shape None, a None in uns)."""
+    found = {}
+    with PackedArchive(path)._member_window("header.h5ad") as window, h5py.File(window, "r") as f:
+
+        def visit(name, obj):
+            if isinstance(obj, h5py.Dataset) and obj.shape not in (None, ()):
+                found[name] = (obj.compression, bool(obj.shuffle))
+
+        f.visititems(visit)
+    return found
+
+
+def _assert_header_gzipped(path):
+    filters = _header_filters(path)
+    assert any(name.startswith("var/") for name in filters), filters
+    assert {compression for compression, _ in filters.values()} == {"gzip"}, filters
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+@pytest.mark.parametrize("mode", ["no_obs", "full"])
+def test_every_writer_gzips_the_header(tmp_path, writer, mode):
+    """docs/format.md section 7: every cell writer stores each header.h5ad dataset with gzip, in
+    both modes. uns holds a string, which a shuffle option would make h5py refuse (the push
+    writer stores no uns)."""
+    a = _adata()
+    a.var["symbol"] = [f"S{i % 3}" for i in range(a.n_vars)]
+    a.uns["note"] = "text"
+    a.obsm["X_pca"] = np.arange(2 * a.n_obs, dtype=np.float32).reshape(a.n_obs, 2)
+    path = writer(tmp_path, a, header=mode)
+    _assert_header_gzipped(path)
+    _assert_header_mode(path, mode)
+    with open_cell(path) as store:
+        assert list(store.var["symbol"].astype(str)) == list(a.var["symbol"])
+        if writer is not _write_push:
+            assert store.uns == {"note": "text"}
+            order = a.obs_names.get_indexer(store.obs_names)
+            np.testing.assert_array_equal(store.obsm["X_pca"], a.obsm["X_pca"][order])
+
+
+def test_the_shard_layout_keeps_an_uncompressed_header(tmp_path):
+    """The gzip header is the cell layout's: the shard layout writes the header it always
+    wrote."""
+    path = tmp_path / "a.shad"
+    write_sharded(_adata(), path, layout="shard", n_shards=1, n_workers=1)
+    filters = _header_filters(path)
+    assert filters and set(filters.values()) == {(None, False)}, filters
+
+
+def test_a_header_anndata_cannot_compress_is_written_uncompressed(tmp_path):
+    """A zero-dimensional structured array in uns, to which anndata passes the compression
+    option and h5py refuses it (codex): the write and the edits that keep it store the header
+    uncompressed, as 0.13.0 did, and the edit that drops it compresses the header again."""
+    a = _adata()
+    record = np.zeros((), dtype=[("count", "i4")])
+    a.uns["record"] = record
+    path = _write_adata(tmp_path, a)
+
+    def var_compression():
+        return {c for name, (c, _) in _header_filters(path).items() if name.startswith("var/")}
+
+    assert var_compression() == {None}
+    _assert_header_mode(path, "no_obs")
+    with open_cell(path) as store:
+        np.testing.assert_array_equal(store.uns["record"], record)
+        # The array itself: some anndata versions read it back as a numpy.void, which anndata
+        # cannot write.
+        store.update_header(uns={"record": record, "edited": "yes"})
+    assert var_compression() == {None}
+    with open_cell(path) as store:
+        assert store.uns["edited"] == "yes"
+        np.testing.assert_array_equal(store.uns["record"], record)
+        store.update_header(uns={"edited": "again"})
+    _assert_header_gzipped(path)
+    _assert_header_mode(path, "no_obs")

@@ -507,7 +507,7 @@ on-disk specification of the container and the per-cell layout, including its co
 The v2 shard format is **frozen**: every release keeps reading v2 archives written by v0.3.0+,
 enforced by committed golden fixtures and a reverse-compatibility test. The per-cell format
 (`schema_version` 5 and 6) is **stable**: every release from 0.13.0 on reads both versions, and a
-reverse-compatibility test reads committed archives that 0.9.1, 0.12.0 and 0.13.0 wrote.
+reverse-compatibility test reads committed archives that 0.9.1, 0.12.0, 0.13.0 and 0.13.1 wrote.
 
 Both are self-describing: a per-cell archive names its codec and schema version in
 `manifest.json`, archive-wide, and a reader that does not recognize either one **raises** instead

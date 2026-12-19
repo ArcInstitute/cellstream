@@ -476,3 +476,141 @@ def test_write_header_no_obs_removes_partial_files(tmp_path, monkeypatch, stage)
         header.write_header(_make_adata_for_header(), p, mode="no_obs")
     assert not p.exists()
     assert not p.with_name(p.name + ".full.tmp").exists()
+
+
+def _dataset_filters(path):
+    """{dataset name: (compression, shuffle)} for every dataset of an h5ad file, as None for a
+    scalar or a null dataset (shape None, how anndata stores a None in uns): HDF5 cannot filter
+    either."""
+    import h5py
+
+    found = {}
+    with h5py.File(path, "r") as f:
+
+        def visit(name, obj):
+            if isinstance(obj, h5py.Dataset):
+                unfilterable = obj.shape in (None, ())
+                found[name] = None if unfilterable else (obj.compression, obj.shuffle)
+
+        f.visititems(visit)
+    return found
+
+
+@pytest.mark.parametrize("mode", ["full", "no_obs"])
+@pytest.mark.parametrize("obsm_frame", [False, True], ids=["arrays", "frame"])
+def test_write_header_compress_gzips_every_dataset(tmp_path, mode, obsm_frame):
+    """compress=True, the cell layout's header (docs/format.md section 7): every dataset -- obs
+    in full mode, var with a categorical, uns, the annotation matrices and the empty X -- is
+    gzip-compressed, the scalars are left unfiltered, and the header reads back as the
+    uncompressed one does. The string scalars in uns are the case a shuffle option breaks:
+    anndata passes it on to them and h5py refuses a filter on a scalar."""
+    import anndata as ad
+    import scipy.sparse as sp
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.obs_names = [f"BC{i:05d}" for i in range(a.n_obs)]
+    a.var["symbol"] = [f"S{i % 7}" for i in range(a.n_vars)]  # repeated: stored as a categorical
+    a.uns["nested"] = {
+        "label": "text",
+        "k": 3,
+        "flag": True,
+        "missing": None,
+        "values": np.arange(4.0),
+    }
+    a.obsp["conn"] = sp.eye(a.n_obs, format="csr")
+    a.varp["conn"] = sp.eye(a.n_vars, format="csr")
+    if obsm_frame:
+        a.obsm["meta"] = pd.DataFrame({"q": np.arange(a.n_obs)}, index=a.obs_names)
+    plain, packed = tmp_path / "plain.h5ad", tmp_path / "packed.h5ad"
+    write_header(a, plain, mode=mode)
+    write_header(a, packed, mode=mode, compress=True)
+
+    filters = _dataset_filters(packed)
+    arrays = {name: f for name, f in filters.items() if f is not None}
+    assert {compression for compression, _ in arrays.values()} == {"gzip"}, filters
+    for name in (
+        "X/indptr",
+        "var/symbol/codes",
+        "var/symbol/categories",
+        "uns/nested/values",
+        "obsm/X_pca",
+        "varm/coef",
+        "obsp/conn/data",
+        "varp/conn/indptr",
+    ):
+        assert name in arrays, name
+    if mode == "full":
+        assert "obs/score" in arrays and "obs/sample/codes" in arrays
+    for scalar in (
+        "uns/pipeline_version",
+        "uns/nested/label",
+        "uns/nested/k",
+        "uns/nested/missing",
+    ):
+        assert filters[scalar] is None, scalar
+    # compress=False compresses nothing but a no_obs header's placeholder obs and empty X.
+    for name, f in _dataset_filters(plain).items():
+        placeholder = mode == "no_obs" and name.startswith(("obs/", "X/"))
+        assert f in ((None, False), None) or (placeholder and f == ("gzip", True)), (name, f)
+
+    expected, got = ad.read_h5ad(plain), ad.read_h5ad(packed)
+    pd.testing.assert_frame_equal(got.obs, expected.obs)
+    pd.testing.assert_frame_equal(got.var, expected.var)
+    assert got.uns["pipeline_version"] == expected.uns["pipeline_version"]
+    assert got.uns["nested"].keys() == expected.uns["nested"].keys()
+    for key, value in expected.uns["nested"].items():
+        np.testing.assert_array_equal(got.uns["nested"][key], value)
+    for field in ("obsm", "varm"):
+        assert getattr(got, field).keys() == getattr(expected, field).keys()
+        for key, value in getattr(expected, field).items():
+            if isinstance(value, pd.DataFrame):
+                pd.testing.assert_frame_equal(getattr(got, field)[key], value)
+            else:
+                np.testing.assert_array_equal(getattr(got, field)[key], value)
+    for field in ("obsp", "varp"):
+        np.testing.assert_array_equal(
+            getattr(got, field)["conn"].toarray(), getattr(expected, field)["conn"].toarray()
+        )
+    assert got.X.shape == expected.X.shape and got.X.nnz == 0
+
+
+@pytest.mark.parametrize("mode", ["full", "no_obs"])
+def test_write_header_writes_uncompressed_what_anndata_cannot_compress(tmp_path, mode):
+    """anndata passes compression on to a zero-dimensional structured array in uns, and h5py
+    refuses a filter on a scalar (codex): that header is written uncompressed, as 0.13.0 wrote
+    it, rather than not at all."""
+    import anndata as ad
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.uns["record"] = np.zeros((), dtype=[("count", "i4")])
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode=mode, compress=True)
+    filters = _dataset_filters(p)
+    assert filters["uns/record"] is None
+    for name, f in filters.items():
+        placeholder = mode == "no_obs" and name.startswith(("obs/", "X/"))
+        assert f in ((None, False), None) or (placeholder and f == ("gzip", True)), (name, f)
+    got = ad.read_h5ad(p)
+    np.testing.assert_array_equal(got.uns["record"], a.uns["record"])
+    pd.testing.assert_frame_equal(got.var, a.var)
+
+
+def test_write_header_writes_uncompressed_without_the_gzip_filter(tmp_path, monkeypatch):
+    """h5py raises ValueError for compression="gzip" when its HDF5 was built without zlib
+    (Gemini): a full header is then written uncompressed, as 0.13.0 wrote it. (A no_obs header
+    needs deflate for its placeholder index, as in 0.13.0.)"""
+    import anndata as ad
+    from h5py._hl import filters
+
+    from cellstream.header import write_header
+
+    monkeypatch.setattr(filters, "encode", tuple(f for f in filters.encode if f != "gzip"))
+    a = _make_adata_for_header()
+    p = tmp_path / "header.h5ad"
+    write_header(a, p, mode="full", compress=True)
+    assert {f for f in _dataset_filters(p).values() if f is not None} == {(None, False)}
+    pd.testing.assert_frame_equal(ad.read_h5ad(p).var, a.var)

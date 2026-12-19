@@ -4,6 +4,35 @@ All notable changes to **cellstream** are documented here. The format is based o
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] — 2026-12-19
+
+**Cell archives store `header.h5ad` gzip-compressed, which makes each archive 0.5 to 1.1 MB
+smaller for a 36,601-gene table.** cellstream 0.12.0 and 0.13.0 read and edit the archives this
+release writes (see Changed).
+
+### Changed
+
+- **Cell archives store `header.h5ad` gzip-compressed.** `write_cell_archive`,
+  `CellArchiveWriter`, `concat_cell_archives`, `write_sharded(layout="cell")` and the metadata
+  edits (`update_obs`, `update_var`, `update_header`) write every dataset of the header that can
+  take a filter (neither a scalar nor a null dataset) with HDF5's gzip filter, in both header
+  modes (docs/format.md section 7). The gene table in `var` is written into every file whatever
+  its number of cells: for 36,601 genes the header goes from 1.79 to 1.27 MB with gene IDs alone,
+  and from 3.56 to 2.47 MB with symbols and feature types. HDF5 keeps the gene names themselves in
+  a heap that no filter covers; gzip shrinks their references and the numeric arrays. A
+  `header="full"` header of 600,000 cells goes from 37.8 to 22.6 MB. Writing the header takes 5 to
+  25 ms longer at 300 cells and 0.1 to 0.15 s longer at 600,000; reading it takes 2 to 4 ms longer
+  at 300 cells. HDF5 decodes gzip without a plugin, so cellstream 0.12.0 and 0.13.0 read these
+  archives, and edit them; their edits write the header back without this compression, and the
+  next edit by this release compresses it again. The filter is gzip without shuffle because
+  anndata passes a shuffle option on to a string scalar in `uns`, and h5py refuses any filter on a
+  scalar. A header that cannot be written compressed is written uncompressed, as before: anndata
+  passes even gzip on to a zero-dimensional structured array in `uns`, and an h5py built without
+  zlib has no gzip (a `header="no_obs"` header still needs gzip for its placeholder index, as in
+  0.13.0). The shard layout's header is unchanged. The reverse-compatibility test,
+  `tests/cell/test_golden_reverse_compat.py`, gains a pair of archives with a gzip-compressed
+  header, written by this release.
+
 ## [0.13.0] — 2026-12-18
 
 **New cell archives leave the obs copy out of `header.h5ad`, and the per-cell format is no longer
@@ -676,6 +705,7 @@ placeholder was uploaded to PyPI in July 2026 to reserve the name and contains n
   (`mudata`) reads belong to that layout, not to the per-cell store.
 - **`.layers` and `.raw` are not stored** by the per-cell layout.
 
+[0.13.1]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.1
 [0.13.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.0
 [0.12.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.12.0
 [0.11.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.11.0

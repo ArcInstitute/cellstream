@@ -509,6 +509,19 @@ def test_header_h5ad_is_a_real_h5ad_with_an_empty_x(tmp_path, header):
             index = read_elem(f["obs"][f["obs"].attrs["_index"]])
             assert index.dtype == np.dtype("int64")
             np.testing.assert_array_equal(index, np.arange(spec.n_obs))
+        # Only HDF5's built-in filters, read from each dataset's creation property list. Here,
+        # with nothing in uns, the reference writers deflate every dataset that can take a
+        # filter: neither a scalar nor a null dataset (shape None, a None in uns).
+        builtin = {h5py.h5z.FILTER_DEFLATE, h5py.h5z.FILTER_SHUFFLE}
+        datasets = []
+        f.visititems(lambda _, obj: datasets.append(obj) if isinstance(obj, h5py.Dataset) else None)
+        assert any(d.name.startswith("/var/") for d in datasets)
+        for d in datasets:
+            plist = d.id.get_create_plist()
+            codes = {plist.get_filter(i)[0] for i in range(plist.get_nfilters())}
+            assert codes <= builtin, (d.name, codes)
+            filterable = d.shape not in (None, ())
+            assert (h5py.h5z.FILTER_DEFLATE in codes) == filterable, (d.name, codes)
     obs = pd.read_parquet(io.BytesIO(spec.member("obs.parquet")))
     assert len(obs) == spec.n_obs
     if header == "full":

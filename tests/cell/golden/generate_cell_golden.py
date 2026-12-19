@@ -29,6 +29,8 @@ The committed sets:
   PYTHONPATH=src and setuptools-scm's version for that commit in src/cellstream/_version.py, so
   their manifests record a private development version. They are the first sets written with
   header="no_obs", the default from 0.13.0.
+- 0.13.1: the header-gzip branch before the 0.13.1 tag, run the same way. They are the first
+  sets whose header.h5ad is gzip-compressed.
 """
 
 from __future__ import annotations

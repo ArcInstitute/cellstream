@@ -18,7 +18,13 @@ from cellstream.errors import ArchiveChangedError, IncompatibleSchemaError
 from cellstream.manifest import EDIT_TOKEN
 from cellstream.packed import writer as packed_writer
 from cellstream.packed.reader import PackedArchive
-from tests.cell.test_header_mode import _adata, _assert_header_mode, _header_obs
+from tests.cell.test_header_mode import (
+    _adata,
+    _assert_header_gzipped,
+    _assert_header_mode,
+    _header_filters,
+    _header_obs,
+)
 
 ABSENT = object()
 
@@ -521,3 +527,55 @@ def test_an_archive_without_the_key_edits_as_full(tmp_path, monkeypatch):
         assert "header" not in store.manifest
     obs["grp"] = obs["grp"].astype("category")
     pd.testing.assert_frame_equal(PackedArchive(p).header_adata().obs, obs)
+
+
+@pytest.mark.parametrize("mode", ["no_obs", "full"])
+@pytest.mark.parametrize(
+    "edit", ["update_obs", "update_var", "update_header_uns", "update_header_obsm_frame"]
+)
+def test_every_edit_writes_a_gzip_header(tmp_path, mode, edit):
+    """docs/format.md section 7: an edit rewrites a cell archive's header gzip-compressed, in its
+    mode. uns holds strings, which a shuffle option would make h5py refuse."""
+    p = _write(tmp_path, header=mode)
+    with open_cell(p) as store:
+        if edit == "update_obs":
+            store.update_obs(store.obs.assign(new=1))
+        elif edit == "update_var":
+            store.update_var(store.var.assign(new="x"))
+        elif edit == "update_header_uns":
+            store.update_header(uns={"method": "edited", "nested": {"by": "test", "k": 1}})
+            assert store.uns == {"method": "edited", "nested": {"by": "test", "k": 1}}
+        else:
+            store.update_header(obsm={"meta": _frame(store.obs.index)})
+    _assert_header_gzipped(p)
+    if edit != "update_header_obsm_frame":
+        _assert_header_mode(p, mode)
+    else:  # a no_obs header keeps the cell names while obsm holds a DataFrame
+        with open_cell(p) as store:
+            assert store.manifest["header"] == mode
+            pd.testing.assert_frame_equal(store.obsm["meta"], _frame(store.obs.index))
+
+
+@pytest.mark.parametrize(
+    "fixture", ["0.12.0-pfordelta-grouped.csad", "0.13.0-zstd-plain.csad"], ids=["full", "no_obs"]
+)
+def test_an_edit_gzips_the_header_an_older_release_wrote(tmp_path, fixture):
+    """The committed archives 0.12.0 (full header) and 0.13.0 (no_obs) wrote, headers
+    uncompressed: an edit rewrites the header gzip-compressed, in the archive's mode, and keeps
+    what it holds, including uns' string scalar."""
+    import shutil
+    from pathlib import Path
+
+    p = tmp_path / fixture
+    shutil.copyfile(Path(__file__).parent / "golden" / fixture, p)
+    assert _header_filters(p)["var/symbol"] == (None, False)
+    with open_cell(p) as store:
+        mode = store.manifest.get("header", "full")
+        var, uns, pca = store.var.copy(), dict(store.uns), np.array(store.obsm["X_pca"])
+        store.update_header(uns={**uns, "edited": "yes"})
+    _assert_header_gzipped(p)
+    with open_cell(p) as store:
+        assert store.manifest.get("header", "full") == mode
+        pd.testing.assert_frame_equal(store.var, var)
+        assert store.uns == {**uns, "edited": "yes"}
+        np.testing.assert_array_equal(store.obsm["X_pca"], pca)

@@ -1310,7 +1310,8 @@ def _write_cell_metadata_files(
     obsm/varm/obsp/varp (cell-axis fields already permuted to storage order by the caller, #229) are
     stored in header.h5ad. The push writer (CellArchiveWriter) passes none, and so does concat with
     annotations="drop" -> empty/None is byte-identical to omitting them, so those writes store
-    X/obs/var/uns only."""
+    X/obs/var/uns only. header.h5ad is written gzip-compressed where anndata can write it so
+    (write_header's compress=True; docs/format.md section 7)."""
     _header.write_obs_parquet(obs_storage, tmpd / fmt.OBS)
     hdr = ad.AnnData(
         X=sp.csr_matrix((n_obs, n_vars), dtype="float32"),
@@ -1324,7 +1325,7 @@ def _write_cell_metadata_files(
         hdr.obsp[k] = v
     for k, v in (varp or {}).items():
         hdr.varp[k] = v
-    _header.write_header(hdr, tmpd / fmt.HEADER, mode=header_mode)
+    _header.write_header(hdr, tmpd / fmt.HEADER, mode=header_mode, compress=True)
     if groups_record is not None:
         (tmpd / fmt.GROUPS).write_text(json.dumps(groups_record))
 

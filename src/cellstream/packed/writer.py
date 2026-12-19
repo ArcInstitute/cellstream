@@ -356,12 +356,13 @@ def write_packed_multi(source, dst_file, *, overwrite=False, unsafe_no_lock=Fals
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _adata_header_bytes(header_adata, *, mode: str = HEADER_FULL) -> bytes:
-    """Serialize a header AnnData (X empty) to header.h5ad bytes via a temp file."""
+def _adata_header_bytes(header_adata, *, mode: str = HEADER_FULL, compress: bool = False) -> bytes:
+    """Serialize a header AnnData (X empty) to header.h5ad bytes via a temp file.
+    ``compress`` is ``write_header``'s: True for a cell archive's header."""
     with tempfile.NamedTemporaryFile(suffix=".h5ad", delete=False) as tf:
         tmpname = tf.name
     try:
-        _header.write_header(header_adata, tmpname, mode=mode)
+        _header.write_header(header_adata, tmpname, mode=mode, compress=compress)
         return Path(tmpname).read_bytes()
     finally:
         Path(tmpname).unlink(missing_ok=True)
@@ -1065,8 +1066,14 @@ def _update_metadata_packed(
             # The shard layout keeps no token: its manifest is carried over byte-for-byte.
             new_token = None
             manifest_blob = pa.member_bytes("manifest.json")
+        # A cell archive's header is rewritten gzip-compressed, as the cell writers write it,
+        # whatever form the edited archive's header was in (docs/format.md section 7).
         metadata_blobs = [
-            ("header.h5ad", "header", _adata_header_bytes(header_adata, mode=mode)),
+            (
+                "header.h5ad",
+                "header",
+                _adata_header_bytes(header_adata, mode=mode, compress=is_cell),
+            ),
             ("obs.parquet", "obs", obs_blob),
             ("manifest.json", "manifest", manifest_blob),
         ]

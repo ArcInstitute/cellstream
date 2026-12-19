@@ -3,6 +3,7 @@
 Its obs is a copy ("full") or a placeholder ("no_obs"); cell readers use obs.parquet
 for obs and cell names. In "no_obs" mode, an obsm DataFrame requires the header to
 keep the cell names instead of an integer placeholder, still without obs columns.
+A cell archive's header is written gzip-compressed (``compress=True``).
 """
 
 from __future__ import annotations
@@ -196,16 +197,26 @@ def concat_cell_axis_fields(obsm_dicts, obsp_dicts) -> tuple[dict, dict]:
     )
 
 
-def write_header(adata: ad.AnnData, path: str | Path, *, mode: str = HEADER_FULL) -> None:
+def write_header(
+    adata: ad.AnnData, path: str | Path, *, mode: str = HEADER_FULL, compress: bool = False
+) -> None:
     """Write var/uns/obsm/varm/obsp/varp with empty CSR X and the requested obs mode.
 
     ``mode="full"`` (default) keeps obs as written by AnnData. ``"no_obs"`` stores no
     obs columns and a compressed integer placeholder index, or the cell names when
     obsm contains a DataFrame (spec section 4.2).
 
+    ``compress=True``, which the cell layout's writers and editors pass, has AnnData write
+    every dataset with HDF5's gzip filter, which HDF5 decodes without a plugin
+    (docs/format.md section 7); scalars cannot take a filter and stay as they are, and a
+    header anndata cannot write so is written uncompressed (``_write_h5ad``). The default,
+    the shard layout's header, compresses nothing but a ``"no_obs"`` header's placeholder
+    obs and empty X, which take gzip and shuffle in both cases.
+
     ``obsp``/``varp`` (pairwise graphs) are serialized when non-empty (Bucket 3).
-    With ``mode="full"``, a no-graph header is byte-identical to the pre-Bucket-3
-    output — anndata writes no ``obsp``/``varp`` groups for empty ``OverloadedDict``s.
+    With ``mode="full"`` and ``compress=False``, a no-graph header is byte-identical
+    to the pre-Bucket-3 output — anndata writes no ``obsp``/``varp`` groups for empty
+    ``OverloadedDict``s.
     The cell-axis ``obsp`` is expected to already be in partition order: the caller
     permutes it (in-memory grouped writes via ``adata[perm].copy()``; grouped path
     writes via ``_write_permuted_metadata``). ``layers``/``.raw`` are still written
@@ -224,23 +235,24 @@ def write_header(adata: ad.AnnData, path: str | Path, *, mode: str = HEADER_FULL
         obsm=dict(adata.obsm),
         varm=dict(adata.varm),
     )
-    # Attach obsp/varp only when non-empty, so a no-graph full-mode header stays
-    # byte-identical to the pre-Bucket-3 output on every anndata version (passing
+    # Attach obsp/varp only when non-empty, so a no-graph, uncompressed full-mode header
+    # stays byte-identical to the pre-Bucket-3 output on every anndata version (passing
     # an empty dict to the constructor can still materialize an empty group).
     for k, v in adata.obsp.items():
         h.obsp[k] = v
     for k, v in adata.varp.items():
         h.varp[k] = v
     if mode == HEADER_FULL:
-        h.write_h5ad(path)
+        _write_h5ad(h, path, compress=compress)
         return
 
     # Serialize the full header first so both modes apply the installed anndata's
     # validation and string-to-categorical conversion, including obs (spec section 4.2).
-    # Copying its other elements preserves their version-specific encodings and attributes.
+    # Copying its other elements preserves their version-specific encodings and attributes,
+    # and their filters.
     tmp = path.with_name(path.name + ".full.tmp")
     try:
-        h.write_h5ad(tmp)
+        _write_h5ad(h, tmp, compress=compress)
         with h5py.File(tmp, "r") as src, h5py.File(path, "w") as dst:
             dst.attrs.update(src.attrs)
             for name in src:
@@ -265,6 +277,28 @@ def write_header(adata: ad.AnnData, path: str | Path, *, mode: str = HEADER_FULL
         raise
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _write_h5ad(h: ad.AnnData, path: Path, *, compress: bool) -> None:
+    """``h.write_h5ad(path)``; if ``compress``, first tried with ``compression="gzip"``, which
+    anndata applies to every dataset but the scalars and null datasets HDF5 cannot filter.
+
+    gzip at h5py's default level, 4: level 9 saved under 0.2% of a 36,601-gene header and took
+    up to five times as long to write. No shuffle: anndata (0.12.19 through 0.14.0) passes it
+    on to a string scalar such as an uns entry, which h5py refuses ("Scalar datasets don't
+    support chunk/filter options"); it saved at most 0.7% of that header. anndata passes even
+    ``compression`` on to a zero-dimensional structured array in uns (TypeError), and h5py on
+    an HDF5 built without zlib has no gzip (ValueError, Gemini). A header that cannot be
+    written compressed is written uncompressed, as before 0.13.1, rather than not at all. A
+    write that fails uncompressed too raises that error.
+    """
+    if compress:
+        try:
+            h.write_h5ad(path, compression="gzip")
+            return
+        except (TypeError, ValueError):
+            pass
+    h.write_h5ad(path)
 
 
 def read_header_obs(path: str | Path) -> pd.DataFrame:

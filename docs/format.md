@@ -649,8 +649,8 @@ values. `obsm` and `obsp` are already permuted into storage order (`obsp`, being
 on both axes). `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` live only here.
 
 * **`header="full"`**, also the meaning of an absent key: `obs` holds its columns and cell
-  names in storage order, as `AnnData.write_h5ad` writes them with its defaults. This is the
-  header form written by cellstream 0.12.0.
+  names in storage order, as `AnnData.write_h5ad` writes them. Apart from compression (below),
+  this is the header form written by cellstream 0.12.0.
 * **`header="no_obs"`**, the new default: `obs` MUST have `n_obs` rows and no columns. When
   no value of `obsm` is a DataFrame, its index MUST be int64 `0 … n_obs-1`, stored with
   deflate (gzip) and shuffle. For `n_obs == 0` this is a zero-length int64 index. When any
@@ -661,15 +661,29 @@ on both axes). `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` live only here.
   header's encodings unchanged.
 
 The reference writer first writes a full temporary header with `AnnData.write_h5ad`, including
-`obs`, then copies every element except `obs` and `X`, and the root attributes, into the final
-header. It writes the reduced `obs` and empty `X` with `anndata.io.write_elem` and removes the
-temporary file. Thus both modes perform the same anndata validations and string-to-categorical
-conversion, even for obs columns that `no_obs` omits. Older editors can leave columns and
+`obs` and compressed as below, then copies every element except `obs` and `X`, and the root
+attributes, into the final header; a copied dataset keeps its filters. It writes the reduced
+`obs` and empty `X` with `anndata.io.write_elem` and removes the temporary file. Thus both
+modes perform the same anndata validations and string-to-categorical conversion, even for obs
+columns that `no_obs` omits. Older editors can leave columns and
 placeholder strings in a `no_obs` header (§11); readers MUST NOT use them as cell metadata.
 
 `header.h5ad` MUST use only filters built into HDF5 — deflate and shuffle — and MUST NOT use
 a plugin filter anywhere in the file. Plain HDF5 and anndata MUST be able to read it without
 loading a filter plugin.
+
+**Compression.** Any dataset of `header.h5ad` MAY be stored with deflate, with or without
+shuffle, so a reader MUST support both filters. HDF5 provides both without a plugin; deflate
+needs an HDF5 built with zlib, as h5py's wheels and the usual HDF5 builds are. From cellstream
+0.13.1 the reference writers and editors deflate every dataset that can take a filter (neither
+a scalar nor a null dataset), in both modes: they pass `compression="gzip"` (level 4) to
+`AnnData.write_h5ad`, and the `no_obs` placeholder index and empty `X` keep deflate and
+shuffle. A header that anndata cannot write with that option is written without it, as before
+0.13.1: anndata passes the option on to a zero-dimensional structured array in `uns`, which
+HDF5 cannot filter. Earlier releases compressed only the two `no_obs` datasets. Compression
+changes no element's anndata encoding. HDF5 keeps the characters of variable-length strings,
+such as the names in `var`, in a global heap that no filter covers: deflate shrinks their
+references and the numeric arrays, not the strings.
 
 Because it is a real h5ad, a reader can hand the member's byte range to HDF5 directly — the
 reference implementation exposes a seekable window over the archive's `mmap` and never copies
@@ -888,7 +902,8 @@ and the decode-level bound).
   version. Readers MUST ignore keys they do not know, which is what makes that safe.
   `header` (§6.8) is such a key: cellstream 0.12.0 and earlier readers take obs from parquet
   and can read `no_obs` archives. Older readers can emit anndata's "Transforming to str index."
-  warning for the integer placeholder. Full-mode archives differ from 0.12.0's only by the key.
+  warning for the integer placeholder. Full-mode archives differ from 0.12.0's only by the key
+  and, from 0.13.1, by their header's compression.
   This does not remove dependency-stack limitations shared by both modes: an `obsm` DataFrame
   written on pandas 3 / anndata 0.13 can fail 0.12.0's `gather_rows_adata` on pandas 2 /
   anndata 0.12 because the frame's string-index dtype differs from parquet's read-back dtype.
@@ -903,6 +918,12 @@ and the decode-level bound).
   and repairs this, provided real names can be built. If they cannot, removing the frames
   permits the edit; passing the mismatched frames back explicitly, including through
   `update_all=True`, is refused. Upgrade every writer of an archive together.
+* Header compression (§7) needs no manifest key and no new `schema_version`: HDF5 records each
+  dataset's filters and decodes deflate and shuffle without a plugin. cellstream 0.12.0 and
+  0.13.0 read archives whose header 0.13.1 compressed, and edit them. Their edits write the
+  header as those releases always did, without this compression (0.13.0 still deflates a
+  `no_obs` header's placeholder index and empty `X`), and the next edit by 0.13.1 or later
+  compresses it again.
 * The container (`SHPK` version 1) is shared by both layouts and has not changed.
 * The write lock's protocol changed after 0.11.0, when the holder began deleting `<file>.lock` on
   release (§2.4). Writers of one archive from before and after that change do not exclude each
@@ -946,7 +967,7 @@ size 58110 bytes                            offset  length
   x_offsets                                   8192     328   = 8 * 41
   x_indptr                                   12288     328   = 8 * 41 ; [40] == 960 == total_nnz
 --- shard_region_end = 16384 ---------------------------------------------------------------
-  header.h5ad                                16384   31888   empty CSR X, int64 obs placeholder, var
+  header.h5ad                                16384   29224   empty CSR X, int64 obs placeholder, var
   obs.parquet                                49152    2163
   manifest.json                              53248     668
   groups.json                                57344     158   ctrl:[0,10) a:[10,23) b:[23,40)
