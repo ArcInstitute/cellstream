@@ -8,8 +8,12 @@ A cell archive's header is written gzip-compressed (``compress=True``).
 
 from __future__ import annotations
 
+import functools
+import io
 import json
 import math
+import re
+import sys
 import warnings
 from pathlib import Path
 
@@ -19,6 +23,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from anndata.io import read_elem, write_elem
+from pandas.api.types import infer_dtype, is_numeric_dtype
 
 from cellstream.errors import IncompatibleSchemaError
 from cellstream.manifest import HEADER_FULL, check_header_option
@@ -204,7 +209,7 @@ def write_header(
 
     ``mode="full"`` (default) keeps obs as written by AnnData. ``"no_obs"`` stores no
     obs columns and a compressed integer placeholder index, or the cell names when
-    obsm contains a DataFrame (spec section 4.2).
+    obsm contains a DataFrame (spec section 4.2). Both modes accept and refuse the same obs.
 
     ``compress=True``, which the cell layout's writers and editors pass, has AnnData write
     every dataset with HDF5's gzip filter, which HDF5 decodes without a plugin
@@ -226,34 +231,26 @@ def write_header(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    empty_X = sp.csr_matrix((adata.n_obs, adata.n_vars), dtype="float32")
-    h = ad.AnnData(
-        X=empty_X,
-        obs=adata.obs.copy(),
-        var=adata.var.copy(),
-        uns=dict(adata.uns),
-        obsm=dict(adata.obsm),
-        varm=dict(adata.varm),
-    )
-    # Attach obsp/varp only when non-empty, so a no-graph, uncompressed full-mode header
-    # stays byte-identical to the pre-Bucket-3 output on every anndata version (passing
-    # an empty dict to the constructor can still materialize an empty group).
-    for k, v in adata.obsp.items():
-        h.obsp[k] = v
-    for k, v in adata.varp.items():
-        h.varp[k] = v
     if mode == HEADER_FULL:
-        _write_h5ad(h, path, compress=compress)
+        _write_h5ad(_header_adata(adata, adata.obs.copy()), path, compress=compress)
         return
 
-    # Serialize the full header first so both modes apply the installed anndata's
-    # validation and string-to-categorical conversion, including obs (spec section 4.2).
-    # Copying its other elements preserves their version-specific encodings and attributes,
-    # and their filters.
+    # Have AnnData write a whole header first, so both modes apply the installed anndata's
+    # validation, of obs too, and its string-to-categorical conversion (spec section 4.2).
+    # Copying every element but obs and X preserves their version-specific encodings and
+    # attributes, and their filters.
     tmp = path.with_name(path.name + ".full.tmp")
     try:
-        _write_h5ad(h, tmp, compress=compress)
-        with h5py.File(tmp, "r") as src, h5py.File(path, "w") as dst:
+        h = _write_validating_header(adata, tmp, compress=compress)
+        _write_without_obs(h, tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_without_obs(h: ad.AnnData, full: Path, path: Path) -> None:
+    """Write to ``path`` the ``"no_obs"`` form of the header ``h``, which is in ``full``."""
+    try:
+        with h5py.File(full, "r") as src, h5py.File(path, "w") as dst:
             dst.attrs.update(src.attrs)
             for name in src:
                 if name not in ("obs", "X"):
@@ -275,8 +272,118 @@ def write_header(
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    finally:
-        tmp.unlink(missing_ok=True)
+
+
+def _header_adata(adata: ad.AnnData, obs: pd.DataFrame) -> ad.AnnData:
+    """The AnnData of ``adata``'s header, with the given ``obs`` and an empty X."""
+    h = ad.AnnData(
+        X=sp.csr_matrix((adata.n_obs, adata.n_vars), dtype="float32"),
+        obs=obs,
+        var=adata.var.copy(),
+        uns=dict(adata.uns),
+        obsm=dict(adata.obsm),
+        varm=dict(adata.varm),
+    )
+    # Attach obsp/varp only when non-empty, so a no-graph, uncompressed full-mode header
+    # stays byte-identical to the pre-Bucket-3 output on every anndata version (passing
+    # an empty dict to the constructor can still materialize an empty group).
+    for k, v in adata.obsp.items():
+        h.obsp[k] = v
+    for k, v in adata.varp.items():
+        h.varp[k] = v
+    return h
+
+
+def _write_validating_header(adata: ad.AnnData, path: Path, *, compress: bool) -> ad.AnnData:
+    """Write the header a ``"no_obs"`` one is copied from, and return its AnnData. This raises
+    if and only if writing the full header does, and the same error.
+
+    Writing obs itself can take minutes: anndata sorts the distinct values of every text column
+    in natural order (#373). ``_obs_stand_in`` takes its place, and if that cannot be written,
+    obs itself decides.
+    """
+    try:
+        h = _header_adata(adata, _obs_stand_in(adata.obs))
+        _write_h5ad(h, path, compress=compress)
+        return h
+    except Exception:
+        pass
+    h = _header_adata(adata, adata.obs.copy())
+    _write_h5ad(h, path, compress=compress)
+    return h
+
+
+def _obs_stand_in(obs: pd.DataFrame) -> pd.DataFrame:
+    """``obs`` with a constant of the same dtype for each column whose values cannot make
+    anndata refuse it. The constant takes the column's path through anndata, so the installed
+    version's rules on names and dtypes still apply.
+
+    Replaced are the numeric and boolean columns, which anndata judges by dtype, and the text
+    columns that it turns into categoricals and whose values it can write. Text with all values
+    distinct stays, because anndata writes it as strings, which has rules of its own (0.12
+    refuses pandas' ``string`` dtype there). So does a column named like the index, which anndata
+    compares with the index, and one whose name starts with ``/``, which anndata before 0.13
+    can store outside obs, in what the finished header keeps.
+    """
+    stand_in = obs.copy(deep=False)
+    for i, name in enumerate(obs.columns):
+        col = stand_in.iloc[:, i]
+        if name == obs.index.name or str(name).startswith("/"):
+            continue
+        if infer_dtype(col) == "string":  # anndata's own test for a text column
+            if (
+                len(col) > 1  # with one row the constant would not become a categorical
+                and (col.dtype == object or _writes_categories_as_objects())
+                and _becomes_categorical(col)
+                and _is_writable_text(col)
+            ):
+                stand_in.isetitem(i, pd.Series("", index=obs.index, dtype=col.dtype))
+        elif is_numeric_dtype(col.dtype):
+            stand_in.isetitem(i, pd.Series(0, index=obs.index, dtype=col.dtype))
+    return stand_in
+
+
+def _becomes_categorical(col: pd.Series) -> bool:
+    """anndata turns a text column into a categorical if a value is missing or repeated. The
+    first rows of most columns show it, which saves hashing the rest."""
+    return any(part.isna().any() or not part.is_unique for part in (col.iloc[:1000], col))
+
+
+@functools.cache
+def _writes_categories_as_objects() -> bool:
+    """Whether the installed anndata writes a categorical's text as objects whatever its dtype.
+    Before 0.12.8 it writes the array pandas holds, and for a dtype other than object that
+    changes when it sorts the categories, so there a constant can take another path."""
+    with h5py.File(io.BytesIO(), "w") as f:
+        try:
+            write_elem(f, "text", pd.Categorical(pd.array(["a"], dtype="string")))
+        except Exception:  # it refuses that array
+            return False
+        return isinstance(f.get("text/categories"), h5py.Dataset)
+
+
+def _is_writable_text(col: pd.Series) -> bool:
+    """No value of a text column can make anndata fail to write it as a categorical. h5py refuses
+    an embedded NUL and text that is not UTF-8, such as a lone surrogate. anndata's natural sort
+    can raise on a number it cannot convert to int: one with more digits than Python converts, or
+    one with digits other than 0-9 that natsort does not know."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    try:
+        text = pa.array(col.array, type=pa.large_string(), from_pandas=True)
+        text.validate(full=True)  # Arrow-backed text need not be UTF-8
+    except (UnicodeEncodeError, pa.ArrowException):
+        return False
+    if pc.any(pc.match_substring(text, "\0")).as_py():
+        return False
+    number = r"[^\D0-9]"
+    suspect = pc.invert(pc.string_is_ascii(text))
+    max_digits = sys.get_int_max_str_digits()  # 0: no limit
+    if max_digits:
+        number += rf"|\d{{{max_digits + 1}}}"
+        suspect = pc.or_(suspect, pc.greater(pc.binary_length(text), max_digits))
+    return not any(re.search(number, value) for value in text.filter(suspect).to_pylist())
 
 
 def _write_h5ad(h: ad.AnnData, path: Path, *, compress: bool) -> None:

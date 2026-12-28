@@ -660,13 +660,15 @@ on both axes). `var`, `uns`, `obsm`, `varm`, `obsp`, `varp` live only here.
   empty `X` datasets are stored with deflate and shuffle. All other fields use the full
   header's encodings unchanged.
 
-The reference writer first writes a full temporary header with `AnnData.write_h5ad`, including
-`obs` and compressed as below, then copies every element except `obs` and `X`, and the root
-attributes, into the final header; a copied dataset keeps its filters. It writes the reduced
-`obs` and empty `X` with `anndata.io.write_elem` and removes the temporary file. Thus both
-modes perform the same anndata validations and string-to-categorical conversion, even for obs
-columns that `no_obs` omits. Older editors can leave columns and
-placeholder strings in a `no_obs` header (§11); readers MUST NOT use them as cell metadata.
+The reference writer first writes a full temporary header with `AnnData.write_h5ad`, compressed
+as below, then copies every element except `obs` and `X`, and the root attributes, into the
+final header; a copied dataset keeps its filters. It writes the reduced `obs` and empty `X` with
+`anndata.io.write_elem` and removes the temporary file. In the temporary header's `obs`, a
+constant of the same dtype stands in for each numeric, boolean or text column whose values
+cannot make anndata refuse it; if that header cannot be written, `obs` itself is written
+instead. Thus both modes accept and refuse the same `obs`, columns that `no_obs` omits included,
+and store every other field alike. Older editors can leave columns and placeholder strings in a
+`no_obs` header (§11); readers MUST NOT use them as cell metadata.
 
 `header.h5ad` MUST use only filters built into HDF5 — deflate and shuffle — and MUST NOT use
 a plugin filter anywhere in the file. Plain HDF5 and anndata MUST be able to read it without

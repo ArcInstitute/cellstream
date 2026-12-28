@@ -4,6 +4,27 @@ All notable changes to **cellstream** are documented here. The format is based o
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.2] — 2026-12-28
+
+**Writing a cell archive no longer takes extra minutes when a large obs has text columns.** With
+`header="no_obs"`, the default, every cell write, every concat and every edit that replaces obs
+gains. The files are the same as before, so no archive needs to be rewritten.
+
+### Changed
+
+- **A `header="no_obs"` header no longer takes minutes to write for a large obs with text
+  columns.** To accept and refuse the same obs as a full header, every cell write
+  (`write_cell_archive`, `write_sharded(layout="cell")`, `CellArchiveWriter`), every
+  `concat_cell_archives` and every edit that replaces obs (`update_obs`, `update_header(obs=...)`)
+  had anndata write the whole obs to a temporary file, and anndata sorts the distinct values of
+  each text column in natural order. A constant of the same dtype now stands in for each numeric,
+  boolean or text column whose values cannot make anndata refuse it. For 1,000,000 rows of a real
+  obs (34 columns, 13 of them text) writing the header takes 3.5 s instead of 66 with anndata
+  0.12.19 and 2.4 s instead of 64 with 0.13.4, and adds 0.2 to 0.3 GB of peak memory instead of
+  5.3 to 5.8. A text column with all values distinct is still written as it is, about 3 s per
+  million rows. So is one of pandas' `string` dtype with anndata before 0.12.8. The obs accepted,
+  the errors raised and the content of `header.h5ad` are unchanged, and so is `header="full"`.
+
 ## [0.13.1] — 2026-12-19
 
 **Cell archives store `header.h5ad` gzip-compressed, which makes each archive 0.5 to 1.1 MB
@@ -705,6 +726,7 @@ placeholder was uploaded to PyPI in July 2026 to reserve the name and contains n
   (`mudata`) reads belong to that layout, not to the per-cell store.
 - **`.layers` and `.raw` are not stored** by the per-cell layout.
 
+[0.13.2]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.2
 [0.13.1]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.1
 [0.13.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.13.0
 [0.12.0]: https://github.com/ArcInstitute/cellstream/releases/tag/v0.12.0

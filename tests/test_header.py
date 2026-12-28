@@ -478,6 +478,384 @@ def test_write_header_no_obs_removes_partial_files(tmp_path, monkeypatch, stage)
     assert not p.with_name(p.name + ".full.tmp").exists()
 
 
+def _assert_header_content_equal(left, right, skip=()):
+    """HDF5 message ordering can differ even when the headers have identical content."""
+    import h5py
+
+    def compare(a, b):
+        assert set(a.attrs) == set(b.attrs), a.name
+        for key in a.attrs:
+            np.testing.assert_array_equal(a.attrs[key], b.attrs[key], err_msg=f"{a.name}:{key}")
+        assert isinstance(a, h5py.Group) == isinstance(b, h5py.Group), a.name
+        if isinstance(a, h5py.Group):
+            omitted = set(skip) if a.name == "/" else set()
+            assert set(a) - omitted == set(b) - omitted, a.name
+            for key in set(a) - omitted:
+                compare(a[key], b[key])
+        else:
+            for key in ("dtype", "shape", "chunks", "compression", "compression_opts", "shuffle"):
+                assert getattr(a, key) == getattr(b, key), (a.name, key)
+            np.testing.assert_array_equal(a[()], b[()], err_msg=a.name)
+
+    with h5py.File(left, "r") as a, h5py.File(right, "r") as b:
+        compare(a, b)
+
+
+def _make_header_adata_from_obs(obs):
+    import anndata as ad
+    import scipy.sparse as sp
+
+    base = _make_adata_for_header()
+    obs = obs.copy()
+    obs.index = obs.index.astype(str)
+    base.var["symbol"] = [f"s{i % 3}" for i in range(base.n_vars)]
+    return ad.AnnData(
+        X=sp.csr_matrix((len(obs), base.n_vars), dtype=np.float32),
+        obs=obs,
+        var=base.var,
+        uns={**base.uns, "values": np.arange(4.0)},
+        obsm={"embedding": np.arange(len(obs) * 2.0).reshape(len(obs), 2)},
+        varm=dict(base.varm),
+    )
+
+
+def _arrow_header_obs(values=None):
+    import pyarrow as pa
+
+    if values is not None:
+        return pd.DataFrame({"text": pd.Series(values, dtype=pd.ArrowDtype(pa.string()))})
+    # Bypass Arrow's UTF-8 validation; pandas can hold this until serialization.
+    raw = pa.Array.from_buffers(
+        pa.large_string(),
+        3,
+        [None, pa.py_buffer(np.array([0, 1, 2, 3], dtype=np.int64)), pa.py_buffer(b"\xffxx")],
+    )
+    array_class = type(pd.array([], dtype="string[pyarrow]"))
+    try:
+        values = array_class(raw)
+    except ValueError:
+        # pandas 2.0 requires 32-bit string offsets; the invalid bytes are unchanged.
+        values = array_class(raw.cast(pa.string()))
+    return pd.DataFrame({"text": values})
+
+
+def _long_digits_header_obs(extra):
+    import sys
+
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("Python's integer string conversion limit is disabled")
+    return pd.DataFrame({"text": ["x" + "9" * (limit + extra), "x5", "x5"]})
+
+
+@pytest.mark.parametrize(
+    "make_obs",
+    [
+        pytest.param(
+            lambda values=values, dtype=dtype: pd.DataFrame(
+                {"text": pd.Series(values, dtype=dtype)}
+            ),
+            id=f"{kind}-{dtype}",
+        )
+        for kind, values in (
+            ("repeated", ["x", "y", "x"]),
+            ("missing-distinct", ["x", None, "y"]),
+            ("missing-repeated", ["x", None, "x"]),
+            # anndata before 0.12.8 takes the string dtype only if natsort reorders the values.
+            ("natural-order", ["x10", "x9", "x9"]),
+            ("distinct", ["x", "y", "z"]),
+            ("all-missing", [None, None, None]),
+        )
+        for dtype in ("object", "str", "string")
+    ]
+    + [
+        pytest.param(lambda: _arrow_header_obs(["x", "y", "x"]), id="arrow-repeated"),
+        pytest.param(lambda: _arrow_header_obs(["x", "y", "z"]), id="arrow-distinct"),
+        pytest.param(lambda: pd.DataFrame({"text": ["x"]}), id="one-row"),
+        pytest.param(
+            lambda: pd.DataFrame({"text": pd.Series([None], dtype="string")}),
+            id="one-row-missing-string",
+        ),
+        pytest.param(lambda: pd.DataFrame({"text": pd.Series([], dtype=object)}), id="no-rows"),
+        pytest.param(lambda: pd.DataFrame({"text": ["x\0bad", "y", "z"]}), id="nul-distinct"),
+        pytest.param(lambda: pd.DataFrame({"text": ["x\0bad", "y", "x\0bad"]}), id="nul-repeated"),
+        pytest.param(lambda: pd.DataFrame({"text": ["x"] * 1499 + ["x\0bad"]}), id="nul-last"),
+        # Explicit object Series prevents pandas 3 from trying to encode the surrogate.
+        pytest.param(
+            lambda: pd.DataFrame({"text": pd.Series(["\ud800", "y", "z"], dtype=object)}),
+            id="surrogate-distinct",
+        ),
+        pytest.param(
+            lambda: pd.DataFrame({"text": pd.Series(["\ud800", "y", "\ud800"], dtype=object)}),
+            id="surrogate-repeated",
+        ),
+        pytest.param(_arrow_header_obs, id="arrow-invalid-utf8"),
+        pytest.param(lambda: _long_digits_header_obs(1), id="digits-over-limit"),
+        pytest.param(lambda: _long_digits_header_obs(0), id="digits-at-limit"),
+        # Kawi digits: decimal digits to Python from 3.12 on, unknown to natsort 8.4.
+        pytest.param(
+            lambda: pd.DataFrame({"text": ["x\U00011f51\U00011f52", "x5", "x5"]}),
+            id="digits-unknown-to-natsort",
+        ),
+        pytest.param(lambda: pd.DataFrame({"text": ["x²", "x٣", "x٣"]}), id="digits-not-ascii"),
+    ]
+    + [
+        pytest.param(
+            lambda values=values: pd.DataFrame({"barcode": values}).rename_axis("barcode"),
+            id=f"index-name-{kind}",
+        )
+        for kind, values in (
+            ("equal", ["0", "1", "2"]),
+            ("distinct", ["x", "y", "z"]),
+            ("repeated", ["x", "x", "y"]),
+            ("numeric", [0, 1, 2]),
+        )
+    ]
+    + [
+        pytest.param(
+            lambda: pd.DataFrame([["x", 1], ["x", 2]], columns=["a", "a"]),
+            id="duplicate-columns",
+        ),
+        pytest.param(lambda: pd.DataFrame({"a/b": [1, 2, 3]}), id="slash-name"),
+        pytest.param(
+            lambda: pd.DataFrame({"a": ["x", "y", "z"], "a/b": [1, 2, 3]}),
+            id="nested-name-distinct",
+        ),
+        pytest.param(
+            lambda: pd.DataFrame({"a": ["x", "y", "x"], "a/b": [1, 2, 3]}),
+            id="nested-name-repeated",
+        ),
+        # anndata before 0.12.8 sorts these categories and then writes a dataset, not a group.
+        pytest.param(
+            lambda: pd.DataFrame(
+                {"a": pd.Series(["x10", "x9", "x9"], dtype="string"), "a/categories/b": [1, 2, 3]}
+            ),
+            id="nested-name-natural-order",
+        ),
+        # One missing value is a categorical, with codes; one "" is not.
+        pytest.param(
+            lambda: pd.DataFrame({"a": pd.Series([None], dtype="string"), "a/codes/b": [1]}),
+            id="nested-name-one-row",
+        ),
+        # anndata before 0.13 stores this column at the root of the file, outside obs.
+        pytest.param(lambda: pd.DataFrame({"/outside": [7, 8, 9]}), id="absolute-name"),
+        pytest.param(lambda: pd.DataFrame({"_index": ["x", "x", "y"]}), id="reserved-name"),
+        pytest.param(lambda: pd.DataFrame({1: ["x", "x", "y"]}), id="integer-name"),
+        pytest.param(
+            lambda: pd.DataFrame({"when": pd.date_range("2020-01-01", periods=3)}),
+            id="datetime",
+        ),
+        pytest.param(
+            lambda: pd.DataFrame({"when": pd.to_timedelta([1, 2, 3], unit="s")}),
+            id="timedelta",
+        ),
+        pytest.param(
+            lambda: pd.DataFrame({"when": pd.Categorical(pd.date_range("2020-01-01", periods=3))}),
+            id="datetime-category",
+        ),
+        pytest.param(
+            lambda: pd.DataFrame({"text": pd.Categorical(["x", "y", "x"])}),
+            id="text-category",
+        ),
+        pytest.param(lambda: pd.DataFrame({"mixed": ["x", 1, None]}), id="mixed-objects"),
+        pytest.param(lambda: pd.DataFrame({"bytes": [b"x", b"y", b"x"]}), id="bytes"),
+    ]
+    + [
+        pytest.param(
+            lambda dtype=dtype, values=values: pd.DataFrame(
+                {"number": pd.Series(values, dtype=dtype)}
+            ),
+            id=dtype,
+        )
+        for dtype, values in (
+            ("float32", [1.5, np.nan, 2.5]),
+            ("int64", [1, 2, 3]),
+            ("bool", [True, False, True]),
+            ("Int64", [1, None, 3]),
+            ("boolean", [True, None, False]),
+            ("complex128", [1 + 2j, 3j, 4]),
+        )
+    ]
+    + [
+        pytest.param(
+            lambda order=order: pd.DataFrame(
+                {"when": pd.date_range("2020-01-01", periods=3), "text": ["x\0bad", "x\0bad", "y"]}
+            )[list(order)],
+            id=f"first-error-{order[0]}",
+        )
+        for order in (("when", "text"), ("text", "when"))
+    ],
+)
+@pytest.mark.parametrize("permissive", [False, True], ids=["default", "permissive"])
+def test_write_header_no_obs_matches_full(tmp_path, make_obs, permissive):
+    """The installed anndata decides which obs work, including which error comes first."""
+    import anndata as ad
+
+    from cellstream.header import write_header
+
+    settings = {"allow_write_nullable_strings": True, "disallow_forward_slash_in_h5ad": False}
+    settings = {k: v for k, v in settings.items() if permissive and hasattr(ad.settings, k)}
+    a = _make_header_adata_from_obs(make_obs())
+    errors = []
+    with ad.settings.override(**settings):
+        for mode in ("full", "no_obs"):
+            try:
+                write_header(a, tmp_path / f"{mode}.h5ad", mode=mode, compress=True)
+            except Exception as exc:
+                errors.append(type(exc))
+            else:
+                errors.append(None)
+    path = tmp_path / "no_obs.h5ad"
+    assert not path.with_name(path.name + ".full.tmp").exists()
+    assert path.exists() == (errors[1] is None)
+    assert errors[0] is errors[1], errors
+    if errors[0] is None:
+        _assert_header_content_equal(tmp_path / "full.h5ad", path, skip=("obs", "X"))
+
+
+def test_write_header_no_obs_passes_constants_to_anndata(tmp_path, monkeypatch):
+    """Repeated text must be replaced before anndata's expensive natural sort."""
+    import anndata as ad
+
+    from cellstream.header import _writes_categories_as_objects, write_header
+
+    n = 1500
+    obs = pd.DataFrame(
+        {
+            "object": pd.Series(["x", "y"] * (n // 2), dtype=object),
+            "string": pd.Series(["x", "y"] * (n // 2), dtype="string"),
+            "missing": pd.Series(["x", None] * (n // 2), dtype=object),
+            "late-repeat": [f"v{i}" for i in range(n - 1)] + ["v1001"],
+            "float": np.arange(n, dtype=np.float32),
+            "int": np.arange(n, dtype=np.int64),
+            "distinct": [f"v{i}" for i in range(n)],
+            "barcode": [str(i) for i in range(n)],
+        }
+    ).rename_axis("barcode")
+    a = _make_header_adata_from_obs(obs)
+    calls = []
+    original = ad.AnnData.write_h5ad
+
+    def record(self, *args, **kwargs):
+        calls.append(self.obs.copy(deep=True))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ad.AnnData, "write_h5ad", record)
+    # anndata before 0.12.8 requires opt-in even for string-valued categorical categories.
+    with ad.settings.override(allow_write_nullable_strings=True):
+        write_header(a, tmp_path / "header.h5ad", mode="no_obs", compress=True)
+    assert len(calls) == 1
+    given = calls[0]
+    pd.testing.assert_index_equal(given.columns, a.obs.columns)
+    pd.testing.assert_index_equal(given.index, a.obs.index)
+    pd.testing.assert_series_equal(given.dtypes, a.obs.dtypes)
+    for name in obs:
+        kept = name == "string" and not _writes_categories_as_objects()
+        if kept or name in ("distinct", "barcode"):
+            pd.testing.assert_series_equal(given[name], a.obs[name])
+        else:
+            assert given[name].nunique(dropna=False) == 1, name
+
+
+def test_write_header_no_obs_refusal_keeps_an_existing_file(tmp_path):
+    """The target is replaced only once anndata has accepted the obs."""
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.obs["bad"] = "x\0"
+    p = tmp_path / "header.h5ad"
+    p.write_bytes(b"an earlier header")
+    with pytest.raises(ValueError, match="NULL"):
+        write_header(a, p, mode="no_obs", compress=True)
+    assert p.read_bytes() == b"an earlier header"
+    assert not p.with_name(p.name + ".full.tmp").exists()
+
+
+def test_obs_stand_in_keeps_string_dtypes_that_anndata_writes_two_ways(monkeypatch):
+    """Before anndata 0.12.8 the form their categories take depends on the order of the values."""
+    from cellstream import header
+
+    obs = pd.DataFrame({"string": pd.Series(["x10", "x9", "x9"], dtype="string")})
+    obs["object"] = pd.Series(["x10", "x9", "x9"], dtype=object)
+    for one_way in (True, False):
+        monkeypatch.setattr(
+            header, "_writes_categories_as_objects", lambda one_way=one_way: one_way
+        )
+        given = header._obs_stand_in(obs)
+        assert (given["object"] == "").all()
+        assert given["string"].tolist() == ([""] * 3 if one_way else ["x10", "x9", "x9"])
+
+
+def test_obs_stand_in_keeps_a_column_named_like_the_index():
+    """anndata compares it with the index, so a constant could pass where its values do not
+    (an index of zeros, which anndata 0.13 keeps with restrict_index_types=False)."""
+    from cellstream.header import _obs_stand_in
+
+    index = pd.Index(["a", "b", "c"], name="barcode")
+    obs = pd.DataFrame({"barcode": [1, 2, 3], "umis": [1, 2, 3]}, index=index)
+    given = _obs_stand_in(obs)
+    pd.testing.assert_series_equal(given["barcode"], obs["barcode"])
+    assert (given["umis"] == 0).all()
+
+
+@pytest.mark.parametrize("failure", ["unwritable", "raises"])
+def test_write_header_no_obs_stand_in_fallback(tmp_path, monkeypatch, failure):
+    """A failed stand-in must retry the caller's obs and preserve the resulting header."""
+    import anndata as ad
+
+    from cellstream import header
+
+    a = _make_adata_for_header()
+    expected, actual = tmp_path / "expected.h5ad", tmp_path / "actual.h5ad"
+    header.write_header(a, expected, mode="no_obs", compress=True)
+    calls = []
+    written = []
+    original = ad.AnnData.write_h5ad
+
+    def record(self, *args, **kwargs):
+        written.append(self.obs.copy(deep=True))
+        return original(self, *args, **kwargs)
+
+    def bad_stand_in(obs):
+        calls.append(obs)
+        if failure == "raises":
+            raise RuntimeError("injected stand-in failure")
+        return obs.assign(bad="x\0")  # h5py refuses it whatever the anndata version
+
+    monkeypatch.setattr(header, "_obs_stand_in", bad_stand_in)
+    monkeypatch.setattr(ad.AnnData, "write_h5ad", record)
+    header.write_header(a, actual, mode="no_obs", compress=True)
+    assert len(calls) == 1
+    pd.testing.assert_frame_equal(written[-1], a.obs)
+    _assert_header_content_equal(expected, actual)
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["accepted", "refused"])
+@pytest.mark.parametrize("mode", ["full", "no_obs"])
+def test_write_header_preserves_callers_obs(tmp_path, mode, refused):
+    """Neither stand-in construction nor anndata's categorical conversion may mutate obs."""
+    import anndata as ad
+
+    from cellstream.header import write_header
+
+    a = _make_adata_for_header()
+    a.obs["text"] = pd.Series(["x", "y"] * 30, index=a.obs_names, dtype=object)
+    a.obs["string"] = pd.Series(["x", "y"] * 30, index=a.obs_names, dtype="string")
+    a.obs.index.name = "barcode"
+    if refused:
+        a.obs["bad"] = "x\0"  # h5py refuses it whatever the anndata version
+    before = a.obs.copy(deep=True)
+    try:
+        with ad.settings.override(allow_write_nullable_strings=True):
+            if refused:
+                with pytest.raises(ValueError, match="NULL"):
+                    write_header(a, tmp_path / "header.h5ad", mode=mode, compress=True)
+            else:
+                write_header(a, tmp_path / "header.h5ad", mode=mode, compress=True)
+    finally:
+        pd.testing.assert_frame_equal(a.obs, before)
+
+
 def _dataset_filters(path):
     """{dataset name: (compression, shuffle)} for every dataset of an h5ad file, as None for a
     scalar or a null dataset (shape None, how anndata stores a None in uns): HDF5 cannot filter
